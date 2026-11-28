@@ -29,7 +29,7 @@ from n06.observability.sampler import (
     parse_driver_memory_mb,
     write_timeseries_csv,
 )
-from n06.observability.storage_metrics import measure_object_store_layers
+from n06.observability.storage_metrics import download_s3_prefix, measure_object_store_layers
 from n06.observability.workloads import (
     ConfigVariant,
     DatasetPrepResult,
@@ -127,8 +127,8 @@ def _make_run_record(
         "ended_at": ended_at,
         "wall_seconds": round(wall_seconds, 4),
         "phase_seconds_json": canonical_json(phase_seconds),
-        "startup_seconds": None,
-        "end_to_end_seconds": round(wall_seconds, 4),
+        "startup_seconds": phase_seconds.get("startup"),
+        "end_to_end_seconds": phase_seconds.get("end_to_end", round(wall_seconds, 4)),
         "host_os": env_info.get("host_os"),
         "kernel": env_info.get("kernel"),
         "cpu_model": env_info.get("cpu_model"),
@@ -265,10 +265,12 @@ def run_benchmark(
 
     prepared_by_key: dict[tuple[int, str], DatasetPrepResult] = {}
     shared_query_by_key: dict[tuple[int, str], str] = {}
+    e8_dirs_by_key: dict[tuple[int, str], tuple[Path, str]] = {}
     active_variants: list[ConfigVariant] = []
     for var in variants:
         ds_tx = var.tx_count if var.tx_count is not None else cfg.dataset.transaction_count
         ds_tag = str(var.extra_params.get("dataset_tag") or "default")
+        ds_dist = str(var.extra_params.get("account_distribution") or "UNIFORM")
         ds_key = (ds_tx, ds_tag)
         if ds_key not in prepared_by_key:
             ds_dir = out_root / f"_tmp_dataset_{ds_tx}_{ds_tag}"
@@ -279,6 +281,7 @@ def run_benchmark(
                 out_dir=ds_dir,
                 transactions=ds_tx,
                 seed=effective_seed,
+                account_distribution=ds_dist,
                 env_file=env_file,
                 env=env,
             )
@@ -314,12 +317,29 @@ def run_benchmark(
                     env_file=env_file,
                     env=env,
                 )
+            if spec.experiment == "E8":
+                from n06.storage.object_store import target_from_config
+
+                e8_host_dir = REPO_ROOT / "data" / "_e8_cache" / f"{batch_id}_{ds_tx}"
+                e8_container_dir = f"/opt/n06/data/_e8_cache/{batch_id}_{ds_tx}"
+                datasets_to_cleanup.append(e8_host_dir)
+                s3_target = target_from_config(cfg, env or {})
+                silver_prefix = cfg.paths.silver_prefix.strip("/")
+                for ent in ("transactions", "statements"):
+                    download_s3_prefix(
+                        s3_target,
+                        cfg.object_store.bucket,
+                        f"{silver_prefix}/{ent}/dataset_id={prep.dataset_id}",
+                        e8_host_dir / ent,
+                    )
+                e8_dirs_by_key[ds_key] = (e8_host_dir, e8_container_dir)
         active_variants.append(var)
 
     # Xen kẽ các cấu hình theo vòng lặp xác định bằng seed (ADR-0007 B2.2).
     rng = random.Random(effective_seed)
     run_order = 0
     e4_ref_holder: dict[str, Any] = {}
+    e8_ref_by_tx: dict[int, dict[str, Any]] = {}
 
     def _run_variant(
         var: ConfigVariant, *, rep: int, phase: str, cache_state: str, suffix: str
@@ -336,6 +356,10 @@ def run_benchmark(
             extra["shared_query_name"] = shared_query_by_key[ds_key]
         if spec.experiment == "E4":
             extra["e4_ref_holder"] = e4_ref_holder
+        if spec.experiment == "E8" and ds_key in e8_dirs_by_key:
+            extra["e8_local_dir"] = str(e8_dirs_by_key[ds_key][0])
+            extra["e8_container_dir"] = e8_dirs_by_key[ds_key][1]
+            extra["e8_ref_holder"] = e8_ref_by_tx.setdefault(ds_tx, {})
         row, run_metrics = _execute_single_run(
             cfg=cfg,
             spec_exp=spec.experiment,

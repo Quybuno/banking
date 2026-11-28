@@ -143,6 +143,7 @@ def prepare_benchmark_dataset(
     out_dir: Path,
     transactions: int,
     seed: int,
+    account_distribution: str = "UNIFORM",
     env_file: Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> DatasetPrepResult:
@@ -150,12 +151,21 @@ def prepare_benchmark_dataset(
     temp_cfg_dir = out_dir.parent
     temp_cfg_dir.mkdir(parents=True, exist_ok=True)
     raw_gcfg = json.loads(generator_config.read_text(encoding="utf-8"))
-    dataset_id = f"{cfg.dataset.dataset_id}-{transactions}-{seed}"
+    dist_tag = "skew" if account_distribution == "HOT_ACCOUNT_V1" else "uniform"
+    dataset_id = (
+        f"{cfg.dataset.dataset_id}-{transactions}-{seed}"
+        if dist_tag == "uniform"
+        else f"{cfg.dataset.dataset_id}-{transactions}-{seed}-skew"
+    )
     raw_gcfg["dataset_id"] = dataset_id
     raw_gcfg["seed"] = seed
     raw_gcfg["transaction_count"] = transactions
     raw_gcfg["account_count"] = max(50, transactions // 200)
-    patched_cfg_path = temp_cfg_dir / f"generator-{transactions}-{seed}.json"
+    if account_distribution == "HOT_ACCOUNT_V1":
+        raw_gcfg["account_distribution"] = "HOT_ACCOUNT_V1"
+        raw_gcfg["hot_account_count"] = 10
+        raw_gcfg["hot_account_share_bps"] = 5000
+    patched_cfg_path = temp_cfg_dir / f"generator-{transactions}-{seed}-{dist_tag}.json"
     patched_cfg_path.write_text(json.dumps(raw_gcfg, indent=2), encoding="utf-8")
 
     rss_before = default_process_tree_rss_reader()
@@ -279,6 +289,7 @@ def _run_ingest_stages(
     topic = f"{cfg.kafka.events_topic}.{run_id}".replace(":", "-").lower()[:120]
     query_name = f"bench_{run_id}".replace("-", "_").lower()[:60]
     partitions = int(params.get("kafka_partitions", cfg.kafka.num_partitions))
+    key_strategy = str(params.get("kafka_key") or cfg.producer.key_strategy)
     env = dict(params.get("env") or os.environ)
     env_file = params.get("env_file")
     host_bootstrap = _resolve_host_kafka_bootstrap(env)
@@ -291,7 +302,7 @@ def _run_ingest_stages(
             source_dir=dataset.source_dir,
             topic=topic,
             rate=cfg.producer.rate,
-            key_strategy=cfg.producer.key_strategy,
+            key_strategy=key_strategy,
             allow_non_empty_topic=True,
             config_overrides={
                 "kafka.num_partitions": partitions,
@@ -418,6 +429,41 @@ def _run_ingest_stages(
                         extra_metrics.append(
                             (f"ingestion_latency_{qk}_ms", float(val), "ms", "ingest")
                         )
+        if params.get("experiment") == "E6":
+            scope = "ingest + window"
+            e6_code, e6_payload, _ = _run_bench_spark_job(
+                cfg,
+                mode="e6-window",
+                job_args=["--query-name", query_name],
+                env_file=env_file,
+                env=env,
+            )
+            if e6_code != 0 or e6_payload is None:
+                return WorkloadResult(
+                    exit_code=e6_code or 14,
+                    status="error",
+                    phase_seconds=phases,
+                    records_processed=0,
+                    throughput_entity="transaction",
+                    throughput_scope=scope,
+                    correctness_ok=False,
+                    error_type="E6WindowError",
+                    error_message=f"bench_spark_job e6-window failed ({e6_code})",
+                )
+            w_sec = float(e6_payload.get("window_seconds") or 0.0)
+            phases["window_balance"] = w_sec
+            extra_metrics.extend(
+                [
+                    ("e6_window_seconds", w_sec, "seconds", "e6"),
+                    ("e6_account_days", int(e6_payload.get("account_days") or 0), "count", "e6"),
+                    (
+                        "e6_partition_counts",
+                        json.dumps(e6_payload.get("partition_counts") or {}, sort_keys=True),
+                        "json",
+                        "e6",
+                    ),
+                ]
+            )
         if params.get("run_process_day"):
             as_of = str(params.get("as_of_time") or f"{cfg.dataset.to_date}T23:59:59Z")
             if (dataset.source_dir / "statement_deliveries.jsonl").is_file():
@@ -880,6 +926,308 @@ def _run_e4_format_workload(
     )
 
 
+def _run_e7_write_read_workload(
+    cfg: AppConfig,
+    dataset: DatasetPrepResult,
+    run_id: str,
+    level: Any,
+    params: Mapping[str, Any],
+) -> WorkloadResult:
+    """E7: ghi Silver theo `business_date` (no_repartition vs repartition) rồi đọc lại."""
+    env = dict(params.get("env") or os.environ)
+    env_file = params.get("env_file")
+    rep_mode = str(params["repartition_mode"])
+    code, payload, _ = _run_bench_spark_job(
+        cfg,
+        mode="e7-write-read",
+        job_args=[
+            "--dataset-id",
+            dataset.dataset_id,
+            "--run-id",
+            run_id,
+            "--repartition-mode",
+            rep_mode,
+        ],
+        env_file=env_file,
+        env=env,
+    )
+    if code != 0 or payload is None:
+        return WorkloadResult(
+            exit_code=code or 14,
+            status="error",
+            phase_seconds={},
+            records_processed=0,
+            throughput_entity="transaction",
+            throughput_scope=f"e7-{rep_mode}",
+            correctness_ok=False,
+            error_type="E7SparkError",
+            error_message=f"bench_spark_job e7-write-read failed ({code})",
+        )
+
+    bench_prefix = cfg.paths.benchmark_prefix.strip("/")
+    obj_prefix = f"{bench_prefix}/e7/{run_id}/{rep_mode}"
+    t_list0 = time.monotonic()
+    try:
+        sizes = list_s3_object_sizes(
+            target_from_config(cfg, env), cfg.object_store.bucket, obj_prefix
+        )
+    except Exception:
+        sizes = []
+    list_seconds = round(time.monotonic() - t_list0, 4)
+    from n06.observability.storage_metrics import summarize_file_sizes
+
+    s_sum = summarize_file_sizes(
+        f"e7-{rep_mode}", sizes, tiny_file_bytes=cfg.benchmark.tiny_file_bytes
+    )
+    write_sec = float(payload.get("write_seconds") or 0.0)
+    read_sec = float(payload.get("read_seconds") or 0.0)
+    read_rows = int(payload.get("read_rows") or 0)
+    correctness_ok = (
+        read_rows == dataset.transaction_count if dataset.transaction_count > 0 else True
+    )
+    return WorkloadResult(
+        exit_code=0,
+        status="ok" if correctness_ok else "invalid",
+        phase_seconds={"write": write_sec, "list": list_seconds, "read": read_sec},
+        records_processed=read_rows,
+        throughput_entity="transaction",
+        throughput_scope=f"e7-{rep_mode}",
+        correctness_ok=correctness_ok,
+        unique_key_count=read_rows,
+        error_type=None if correctness_ok else "E7RowCountMismatch",
+        extra_metrics=[
+            ("e7_write_seconds", write_sec, "seconds", "e7"),
+            ("e7_list_seconds", list_seconds, "seconds", "e7"),
+            ("e7_read_seconds", read_sec, "seconds", "e7"),
+            ("e7_file_count", s_sum.object_count, "count", "e7"),
+            ("e7_tiny_file_count", s_sum.tiny_file_count, "count", "e7"),
+            ("e7_total_bytes", s_sum.total_bytes, "bytes", "e7"),
+            ("e7_file_size_p50", s_sum.file_size_p50, "bytes", "e7"),
+            ("e7_file_size_p95", s_sum.file_size_p95, "bytes", "e7"),
+        ],
+    )
+
+
+def _run_e8_duckdb_local(local_dir: Path, *, threads: int, mid_date: str) -> dict[str, Any]:
+    """Chạy Q-A, Q-B, Q-C + full outer join đối soát bằng DuckDB đơn tiến trình."""
+    import duckdb
+
+    t_start0 = time.monotonic()
+    con = duckdb.connect(":memory:")
+    con.execute(f"SET threads = {max(1, threads)};")
+    startup_seconds = round(time.monotonic() - t_start0, 4)
+    try:
+        tx_glob = str(local_dir / "transactions" / "**" / "*.parquet")
+        st_glob = str(local_dir / "statements" / "**" / "*.parquet")
+
+        tx_src = f"read_parquet('{tx_glob}', hive_partitioning=true)"
+        st_src = f"read_parquet('{st_glob}', hive_partitioning=true)"
+
+        t_qa0 = time.monotonic()
+        qa_count = int(con.execute(f"SELECT COUNT(*) FROM {tx_src}").fetchone()[0])
+        qa_seconds = round(time.monotonic() - t_qa0, 4)
+
+        t_qb0 = time.monotonic()
+        qb_rows = con.execute(
+            f"SELECT channel, SUM(CAST(amount_minor AS HUGEINT)) FROM {tx_src} GROUP BY channel"
+        ).fetchall()
+        qb_seconds = round(time.monotonic() - t_qb0, 4)
+        qb_totals = {str(r[0]): int(r[1] or 0) for r in qb_rows}
+
+        t_qc0 = time.monotonic()
+        qc_row = con.execute(
+            f"SELECT COUNT(*), SUM(CAST(amount_minor AS HUGEINT)) FROM {tx_src} "
+            "WHERE CAST(business_date AS VARCHAR) = ?",
+            [mid_date],
+        ).fetchone()
+        qc_seconds = round(time.monotonic() - t_qc0, 4)
+
+        t_j0 = time.monotonic()
+        j_row = con.execute(
+            f"""
+            WITH tx AS (SELECT channel, external_reference, amount_minor AS int_amt FROM {tx_src}),
+                 st AS (SELECT channel, external_reference, amount_minor AS ext_amt FROM {st_src})
+            SELECT COUNT(*),
+                   SUM(CASE WHEN tx.int_amt IS NOT NULL AND st.ext_amt IS NOT NULL
+                            THEN 1 ELSE 0 END)
+            FROM tx FULL OUTER JOIN st USING (channel, external_reference)
+            """
+        ).fetchone()
+        join_seconds = round(time.monotonic() - t_j0, 4)
+
+        return {
+            "startup_seconds": startup_seconds,
+            "qa_seconds": qa_seconds,
+            "qb_seconds": qb_seconds,
+            "qc_seconds": qc_seconds,
+            "join_seconds": join_seconds,
+            "qa_count": qa_count,
+            "qb_totals": qb_totals,
+            "qc_count": int(qc_row[0] or 0),
+            "qc_sum": int(qc_row[1] or 0),
+            "join_rows": int(j_row[0] or 0),
+            "both_rows": int(j_row[1] or 0),
+        }
+    finally:
+        con.close()
+
+
+def _run_e8_engine_workload(
+    cfg: AppConfig,
+    dataset: DatasetPrepResult,
+    run_id: str,
+    level: Any,
+    params: Mapping[str, Any],
+) -> WorkloadResult:
+    """E8: so Spark vs DuckDB trên cùng bản sao cục bộ Parquet Silver đã commit."""
+    env = dict(params.get("env") or os.environ)
+    env_file = params.get("env_file")
+    engine = str(params["engine"])
+    local_dir = Path(str(params["e8_local_dir"]))
+    mid_date = str(params.get("e8_mid_date") or cfg.dataset.from_date)
+
+    t_e2e0 = time.monotonic()
+    if engine == "duckdb":
+        payload = _run_e8_duckdb_local(local_dir, threads=cfg.spark.cores, mid_date=mid_date)
+    else:
+        # Container Spark gắn workspace tại /opt/n06 -> đổi path nếu nằm trong REPO_ROOT,
+        # hoặc dùng /workspace/data nếu mount; an toàn nhất là copy vào REPO_ROOT/.tmp_e8 nếu cần.
+        code, payload, _ = _run_bench_spark_job(
+            cfg,
+            mode="e8-spark",
+            job_args=[
+                "--local-dir",
+                str(params.get("e8_container_dir") or local_dir),
+                "--query-date",
+                mid_date,
+            ],
+            env_file=env_file,
+            env=env,
+        )
+        if code != 0 or payload is None:
+            return WorkloadResult(
+                exit_code=code or 14,
+                status="error",
+                phase_seconds={},
+                records_processed=0,
+                throughput_entity="transaction",
+                throughput_scope="e8-spark",
+                correctness_ok=False,
+                error_type="E8SparkError",
+                error_message=f"bench_spark_job e8-spark failed ({code})",
+            )
+    end_to_end_seconds = round(time.monotonic() - t_e2e0, 4)
+
+    sig = {
+        "qa_count": int(payload.get("qa_count") or 0),
+        "qb_totals": {str(k): int(v) for k, v in (payload.get("qb_totals") or {}).items()},
+        "qc_count": int(payload.get("qc_count") or 0),
+        "qc_sum": int(payload.get("qc_sum") or 0),
+        "join_rows": int(payload.get("join_rows") or 0),
+        "both_rows": int(payload.get("both_rows") or 0),
+    }
+    ref_holder = params.get("e8_ref_holder")
+    correctness_ok = sig["qa_count"] > 0 if dataset.transaction_count > 0 else True
+    if isinstance(ref_holder, dict):
+        if "ref" not in ref_holder:
+            ref_holder["ref"] = sig
+        elif ref_holder["ref"] != sig:
+            correctness_ok = False
+
+    startup_sec = float(payload.get("startup_seconds") or 0.0)
+    qa_sec = float(payload.get("qa_seconds") or 0.0)
+    qb_sec = float(payload.get("qb_seconds") or 0.0)
+    qc_sec = float(payload.get("qc_seconds") or 0.0)
+    join_sec = float(payload.get("join_seconds") or 0.0)
+
+    return WorkloadResult(
+        exit_code=0,
+        status="ok" if correctness_ok else "invalid",
+        phase_seconds={
+            "startup": startup_sec,
+            "qa": qa_sec,
+            "qb": qb_sec,
+            "qc": qc_sec,
+            "join": join_sec,
+            "end_to_end": end_to_end_seconds,
+        },
+        records_processed=sig["qa_count"],
+        throughput_entity="transaction",
+        throughput_scope=f"e8-{engine}",
+        correctness_ok=correctness_ok,
+        unique_key_count=sig["qa_count"],
+        error_type=None if correctness_ok else "E8CrossEngineMismatch",
+        error_message=None if correctness_ok else "Kết quả Spark và DuckDB không khớp.",
+        extra_metrics=[
+            ("e8_startup_seconds", startup_sec, "seconds", "e8"),
+            ("e8_query_qa_seconds", qa_sec, "seconds", "e8"),
+            ("e8_query_qb_seconds", qb_sec, "seconds", "e8"),
+            ("e8_query_qc_seconds", qc_sec, "seconds", "e8"),
+            ("e8_query_join_seconds", join_sec, "seconds", "e8"),
+            ("e8_end_to_end_seconds", end_to_end_seconds, "seconds", "e8"),
+        ],
+    )
+
+
+def _e6_variants(
+    cfg: AppConfig, levels: Sequence[int] | None, tx_count: int | None
+) -> list[ConfigVariant]:
+    tx = tx_count if tx_count is not None else cfg.dataset.transaction_count
+    out: list[ConfigVariant] = []
+    for dist in ("UNIFORM", "HOT_ACCOUNT_V1"):
+        for kstrat in ("transaction_id", "account_from"):
+            tag = "skew" if dist == "HOT_ACCOUNT_V1" else "uniform"
+            out.append(
+                ConfigVariant(
+                    f"E6-{tag}-{kstrat}",
+                    dist,
+                    kstrat,
+                    tx,
+                    {
+                        "account_distribution": dist,
+                        "dataset_tag": tag,
+                        "kafka_key": kstrat,
+                    },
+                )
+            )
+    return out
+
+
+def _e7_variants(
+    cfg: AppConfig, levels: Sequence[int] | None, tx_count: int | None
+) -> list[ConfigVariant]:
+    tx = tx_count if tx_count is not None else cfg.dataset.transaction_count
+    return [
+        ConfigVariant(
+            "E7-no_repartition", "no_repartition", None, tx, {"repartition_mode": "no_repartition"}
+        ),
+        ConfigVariant(
+            "E7-repartition", "repartition", None, tx, {"repartition_mode": "repartition"}
+        ),
+    ]
+
+
+def _e8_variants(
+    cfg: AppConfig, levels: Sequence[int] | None, tx_count: int | None
+) -> list[ConfigVariant]:
+    scales = (
+        list(levels) if levels else ([tx_count] if tx_count is not None else [100_000, 1_000_000])
+    )
+    out: list[ConfigVariant] = []
+    for tx in scales:
+        for eng in ("spark", "duckdb"):
+            out.append(
+                ConfigVariant(
+                    f"E8-{eng}-{tx}",
+                    eng,
+                    tx,
+                    tx,
+                    {"engine": eng},
+                )
+            )
+    return out
+
+
 def _e1_variants(
     cfg: AppConfig, levels: Sequence[int] | None, tx_count: int | None
 ) -> list[ConfigVariant]:
@@ -994,6 +1342,43 @@ def default_workload_registry() -> WorkloadRegistry:
             runner=_run_process_day_only,
             variants_fn=_e5_variants,
             needs_shared_ingest=True,
+        )
+    )
+    registry.register(
+        WorkloadSpec(
+            experiment="E6",
+            variable_name="account_distribution",
+            variable2_name="kafka_key",
+            ram_scope="host",
+            description="Dữ liệu đều vs HOT_ACCOUNT_V1 x Kafka key + số dư lũy kế window",
+            runner=_run_ingest_stages,
+            variants_fn=_e6_variants,
+        )
+    )
+    registry.register(
+        WorkloadSpec(
+            experiment="E7",
+            variable_name="repartition_mode",
+            variable2_name=None,
+            ram_scope="host",
+            description="Ghi Silver theo business_date: không repartition vs repartition",
+            runner=_run_e7_write_read_workload,
+            variants_fn=_e7_variants,
+            needs_shared_ingest=True,
+            needs_shared_silver=True,
+        )
+    )
+    registry.register(
+        WorkloadSpec(
+            experiment="E8",
+            variable_name="engine",
+            variable2_name="transaction_count",
+            ram_scope="process_tree",
+            description="Spark vs DuckDB đơn tiến trình trên cùng bản Silver Parquet cục bộ",
+            runner=_run_e8_engine_workload,
+            variants_fn=_e8_variants,
+            needs_shared_ingest=True,
+            needs_shared_silver=True,
         )
     )
     return registry

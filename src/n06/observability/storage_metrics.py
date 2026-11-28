@@ -116,6 +116,57 @@ def list_s3_object_sizes(target: ObjectStoreTarget, bucket: str, prefix: str) ->
     return sizes
 
 
+def download_s3_prefix(
+    target: ObjectStoreTarget, bucket: str, prefix: str, local_dir: Path
+) -> list[Path]:
+    """Tải toàn bộ object dưới `prefix` về `local_dir` (phục vụ bản sao cục bộ cho E8)."""
+    keys: list[str] = []
+    continuation: str | None = None
+    norm_prefix = prefix.strip("/")
+    if norm_prefix:
+        norm_prefix = f"{norm_prefix}/"
+
+    while True:
+        query: dict[str, str] = {"list-type": "2", "prefix": norm_prefix}
+        if continuation is not None:
+            query["continuation-token"] = continuation
+        resp = _send_request(target, method="GET", path=f"/{bucket}", query=query)
+        if resp.status >= 400:
+            break
+        root = ET.fromstring(resp.body)
+        ns = root.tag.split("}", 1)[0] + "}" if root.tag.startswith("{") else ""
+        for contents in root.findall(f"{ns}Contents"):
+            key_el = contents.find(f"{ns}Key")
+            if key_el is not None and key_el.text:
+                keys.append(key_el.text)
+        trunc_el = root.find(f"{ns}IsTruncated")
+        next_el = root.find(f"{ns}NextContinuationToken")
+        if (
+            trunc_el is not None
+            and trunc_el.text == "true"
+            and next_el is not None
+            and next_el.text
+        ):
+            continuation = next_el.text
+        else:
+            break
+
+    written: list[Path] = []
+    local_dir.mkdir(parents=True, exist_ok=True)
+    for key in keys:
+        rel = key[len(norm_prefix) :] if key.startswith(norm_prefix) else key
+        if not rel or rel.endswith("/"):
+            continue
+        obj_resp = _send_request(target, method="GET", path=f"/{bucket}/{key.lstrip('/')}")
+        if obj_resp.status >= 400:
+            continue
+        dest = local_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(obj_resp.body)
+        written.append(dest)
+    return written
+
+
 def measure_object_store_layers(
     cfg: AppConfig, *, env: Mapping[str, str] | None = None
 ) -> list[LayerStorageMetrics]:

@@ -17,6 +17,7 @@ import sys
 import time
 from collections.abc import Sequence
 
+from pyspark.sql import Window
 from pyspark.sql import functions as F
 
 from n06.config import AppConfig, ConfigValidationError, load_config
@@ -200,14 +201,177 @@ def _run_e4_format(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object
         spark.stop()
 
 
+def _run_e6_window(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object]:
+    """E6: đếm phân bố partition Kafka + tính số dư lũy kế nhỏ nhất theo tài khoản/ngày (S612)."""
+    spark = plan.build_spark(cfg, "n06-bench-e6-window")
+    try:
+        raw_root = plan.layer_root(cfg, plan.LAYER_RAW, "events")
+        raw_df = spark.read.parquet(raw_root).filter(F.col("query_name") == args.query_name)
+        part_rows = raw_df.groupBy("partition").count().collect()
+        partition_counts = {str(r["partition"]): int(r["count"]) for r in part_rows}
+
+        bronze_ledger_root = plan.layer_root(cfg, plan.LAYER_BRONZE, "ledger_entries")
+        bdf = spark.read.parquet(bronze_ledger_root).filter(F.col("query_name") == args.query_name)
+        signed = F.when(F.col("side") == F.lit("CREDIT"), F.col("amount_minor")).otherwise(
+            -F.col("amount_minor")
+        )
+        w = (
+            Window.partitionBy("account_id", "business_date")
+            .orderBy("event_time", "entry_id")
+            .rowsBetween(Window.unboundedPreceding, Window.currentRow)
+        )
+        t0 = time.monotonic()
+        min_bal_df = (
+            bdf.withColumn("running_delta", F.sum(signed).over(w))
+            .groupBy("account_id", "business_date")
+            .agg(F.min("running_delta").alias("min_running_delta"))
+        )
+        account_days = int(min_bal_df.count())
+        window_seconds = round(time.monotonic() - t0, 4)
+        return {
+            "mode": "e6-window",
+            "partition_counts": partition_counts,
+            "account_days": account_days,
+            "window_seconds": window_seconds,
+        }
+    finally:
+        spark.stop()
+
+
+def _run_e7_write_read(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object]:
+    """E7: ghi Silver theo `business_date` (no_repartition vs repartition) rồi đọc lại."""
+    spark = plan.build_spark(cfg, "n06-bench-e7-write-read")
+    try:
+        from n06.storage.control_store import connect_control_store
+
+        store = connect_control_store(cfg.postgres.control)
+        snapshots = store.list_current_snapshots(args.dataset_id, layer=plan.LAYER_SILVER)
+        tx_paths = [s.output_path for s in snapshots if s.entity == "transactions"]
+        if not tx_paths:
+            raise RuntimeError(f"Thiếu Silver transactions cho dataset_id={args.dataset_id}")
+        silver_df = spark.read.parquet(*tx_paths)
+        base_e7 = plan.layer_root(cfg, cfg.paths.benchmark_prefix, "e7")
+        out_uri = f"{base_e7}/{args.run_id}/{args.repartition_mode}"
+
+        t_w0 = time.monotonic()
+        df_to_write = (
+            silver_df.repartition("business_date")
+            if args.repartition_mode == "repartition"
+            else silver_df
+        )
+        df_to_write.write.mode("overwrite").partitionBy("business_date").parquet(out_uri)
+        write_seconds = round(time.monotonic() - t_w0, 4)
+
+        t_r0 = time.monotonic()
+        read_rows = int(spark.read.parquet(out_uri).count())
+        read_seconds = round(time.monotonic() - t_r0, 4)
+        return {
+            "mode": "e7-write-read",
+            "repartition_mode": args.repartition_mode,
+            "write_seconds": write_seconds,
+            "read_seconds": read_seconds,
+            "read_rows": read_rows,
+        }
+    finally:
+        spark.stop()
+
+
+def _run_e8_spark(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object]:
+    """E8 (Spark): đọc cùng bản sao cục bộ Parquet Silver (Q-A, Q-B, Q-C + full outer join)."""
+    t_start0 = time.monotonic()
+    spark = plan.build_spark(cfg, "n06-bench-e8-spark")
+    startup_seconds = round(time.monotonic() - t_start0, 4)
+    try:
+        tx_dir = f"file://{args.local_dir}/transactions"
+        st_dir = f"file://{args.local_dir}/statements"
+        tx_df = spark.read.parquet(tx_dir)
+        st_df = spark.read.parquet(st_dir)
+        dates = sorted(
+            str(r["business_date"])
+            for r in tx_df.select("business_date").distinct().collect()
+            if r["business_date"] is not None
+        )
+        mid_date = args.query_date or (dates[len(dates) // 2] if dates else cfg.dataset.from_date)
+
+        t_qa0 = time.monotonic()
+        qa_count = int(tx_df.count())
+        qa_seconds = round(time.monotonic() - t_qa0, 4)
+
+        t_qb0 = time.monotonic()
+        qb_rows = (
+            tx_df.groupBy("channel")
+            .agg(F.sum(F.col("amount_minor").cast("decimal(30,0)")).alias("total_minor"))
+            .collect()
+        )
+        qb_seconds = round(time.monotonic() - t_qb0, 4)
+        qb_totals = {str(r["channel"]): int(r["total_minor"] or 0) for r in qb_rows}
+
+        t_qc0 = time.monotonic()
+        qc_row = (
+            tx_df.filter(F.col("business_date") == F.lit(mid_date).cast("date"))
+            .agg(
+                F.count("*").alias("cnt"),
+                F.sum(F.col("amount_minor").cast("decimal(30,0)")).alias("total_minor"),
+            )
+            .collect()[0]
+        )
+        qc_seconds = round(time.monotonic() - t_qc0, 4)
+
+        t_join0 = time.monotonic()
+        tx_keys = tx_df.select(
+            "channel",
+            "external_reference",
+            F.col("amount_minor").alias("int_amt"),
+        )
+        st_keys = st_df.select(
+            "channel",
+            "external_reference",
+            F.col("amount_minor").alias("ext_amt"),
+        )
+        joined = tx_keys.join(st_keys, on=["channel", "external_reference"], how="full_outer")
+        join_stats = joined.agg(
+            F.count("*").alias("join_rows"),
+            F.sum(
+                F.when(F.col("int_amt").isNotNull() & F.col("ext_amt").isNotNull(), 1).otherwise(0)
+            ).alias("both_rows"),
+        ).collect()[0]
+        join_seconds = round(time.monotonic() - t_join0, 4)
+
+        return {
+            "mode": "e8-spark",
+            "startup_seconds": startup_seconds,
+            "qa_seconds": qa_seconds,
+            "qb_seconds": qb_seconds,
+            "qc_seconds": qc_seconds,
+            "join_seconds": join_seconds,
+            "qa_count": qa_count,
+            "qb_totals": qb_totals,
+            "qc_count": int(qc_row["cnt"] or 0),
+            "qc_sum": int(qc_row["total_minor"] or 0),
+            "join_rows": int(join_stats["join_rows"] or 0),
+            "both_rows": int(join_stats["both_rows"] or 0),
+            "mid_date": mid_date,
+        }
+    finally:
+        spark.stop()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="n06-bench-spark-job")
     parser.add_argument("--profile", default="benchmark")
-    parser.add_argument("--mode", required=True, choices=("ingest-metrics", "e4-format"))
+    parser.add_argument(
+        "--mode",
+        required=True,
+        choices=("ingest-metrics", "e4-format", "e6-window", "e7-write-read", "e8-spark"),
+    )
     parser.add_argument("--query-name", default="")
     parser.add_argument("--dataset-id", default="")
     parser.add_argument("--run-id", default="")
     parser.add_argument("--format", choices=("json", "parquet"), default="parquet")
+    parser.add_argument(
+        "--repartition-mode", choices=("no_repartition", "repartition"), default="repartition"
+    )
+    parser.add_argument("--local-dir", default="")
     parser.add_argument("--query-date", default="")
     args = parser.parse_args(argv)
 
@@ -219,8 +383,14 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.mode == "ingest-metrics":
         result = _run_ingest_metrics(cfg, args)
-    else:
+    elif args.mode == "e4-format":
         result = _run_e4_format(cfg, args)
+    elif args.mode == "e6-window":
+        result = _run_e6_window(cfg, args)
+    elif args.mode == "e7-write-read":
+        result = _run_e7_write_read(cfg, args)
+    else:
+        result = _run_e8_spark(cfg, args)
 
     print(RESULT_PREFIX + json.dumps(result, sort_keys=True), flush=True)
     return 0
