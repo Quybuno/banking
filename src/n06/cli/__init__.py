@@ -100,6 +100,7 @@ def build_parser() -> argparse.ArgumentParser:
         "\n  15 (KAFKA_DELIVERY_ERROR): Lỗi giao nhận Kafka khi publish (không retry được)"
         "\n  16 (CAPACITY_ERROR)    : Từ chối: không đủ dung lượng ổ hoặc vượt max_transactions"
         "\n  17 (WORKLOAD_UNAVAILABLE): Thí nghiệm/workload chưa có trên nhánh hiện tại"
+        "\n  18 (EARLIER_AS_OF_ERROR): Từ chối ghi đè bằng as_of_time cũ hơn (ADR-0006 Q12)"
     )
     parser = argparse.ArgumentParser(
         prog="n06",
@@ -593,6 +594,11 @@ def build_parser() -> argparse.ArgumentParser:
     process_day_parser.add_argument(
         "--fail-at", choices=("after_write",), default=None, help=argparse.SUPPRESS
     )
+    process_day_parser.add_argument(
+        "--allow-earlier-as-of",
+        action="store_true",
+        help="Cho phép ghi đè bằng as_of_time cũ hơn snapshot hiện tại (ADR-0006 Q12).",
+    )
 
     load_mart_parser = subparsers.add_parser(
         "load-mart",
@@ -666,6 +672,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--mart-only",
         action="store_true",
         help="Bỏ qua process-day, chỉ chạy lại load-mart từ Gold đã commit.",
+    )
+    backfill_parser.add_argument(
+        "--allow-earlier-as-of",
+        action="store_true",
+        help="Cho phép ghi đè bằng as_of_time cũ hơn snapshot hiện tại (ADR-0006 Q12).",
     )
     backfill_parser.add_argument(
         "--json",
@@ -831,6 +842,7 @@ def main(
             business_dates=parsed.business_date or (),
             run_id=parsed.run_id,
             fail_at=parsed.fail_at,
+            allow_earlier_as_of=parsed.allow_earlier_as_of,
             out=stdout,
         )
 
@@ -855,6 +867,7 @@ def main(
             env_file=parsed.env_file,
             query_name=parsed.query_name,
             mart_only=parsed.mart_only,
+            allow_earlier_as_of=parsed.allow_earlier_as_of,
             as_json=parsed.as_json,
             out=stdout,
         )

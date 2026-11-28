@@ -12,6 +12,7 @@ Kiểm tra:
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 from pathlib import Path
@@ -168,6 +169,9 @@ def test_init_local_generates_env_and_never_prints_secrets(tmp_path: Path) -> No
         assert not val.startswith("CHANGE_ME_"), f"Biến {key} vẫn còn CHANGE_ME_"
         if any(token in key for token in ("PASSWORD", "SECRET", "ACCESS_KEY")):
             assert val not in printed, f"Giá trị secret của {key} bị lộ ra stdout!"
+
+    # Airflow đòi khóa Fernet đúng 32 byte base64 URL-safe.
+    assert len(base64.urlsafe_b64decode(env_vars["N06_AIRFLOW_FERNET_KEY"])) == 32
 
     # Kiểm chứng file .env vừa sinh nạp thành công qua load_config của T01
     cfg = load_config(env=env_vars)

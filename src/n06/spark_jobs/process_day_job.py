@@ -25,6 +25,7 @@ from datetime import UTC, date, datetime
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+from n06.cli.doctor import ExitCode
 from n06.config import QUERY_NAME_PATTERN, AppConfig, ConfigValidationError, load_config
 from n06.control import connect_control_db, migrate_up
 from n06.domain import validate_control_report_data
@@ -46,8 +47,9 @@ from n06.storage import (
     generate_run_id,
 )
 
-CONFIG_ERROR_EXIT = 10
-SERVICE_ERROR_EXIT = 14
+CONFIG_ERROR_EXIT = int(ExitCode.CONFIG_ERROR)
+SERVICE_ERROR_EXIT = int(ExitCode.SERVICE_ERROR)
+EARLIER_AS_OF_EXIT = int(ExitCode.EARLIER_AS_OF_ERROR)
 FAIL_POINTS = ("after_write",)
 RESULT_PREFIX = "N06_PROCESS_DAY_RESULT="
 ERROR_PREFIX = "N06_PROCESS_DAY_ERROR="
@@ -56,9 +58,10 @@ ERROR_PREFIX = "N06_PROCESS_DAY_ERROR="
 class DataError(RuntimeError):
     """Input mà T25 chưa xử lý được (T30 quarantine, T31 conflict): job dừng, không bỏ qua."""
 
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, exit_code: int = SERVICE_ERROR_EXIT) -> None:
         super().__init__(message)
         self.code = code
+        self.exit_code = exit_code
 
 
 @dataclass
@@ -598,6 +601,37 @@ def _build_and_write(
     )
     gold_balances = state.persist(date_filter(balances_all))
     # Đối soát chạy trên toàn bộ giao dịch và sao kê của dataset; `--business-date` chỉ lọc đầu ra.
+    prev_recon_snaps = store.list_current_snapshots(
+        dataset_id=dataset_id,
+        layer=plan.LAYER_GOLD,
+        entity="fact_reconciliation",
+    )
+    prev_recon_paths = [
+        s.output_path for s in prev_recon_snaps if s3_listing.exists(spark, s.output_path)
+    ]
+    if prev_recon_paths:
+        previous_recon = spark.read.parquet(*prev_recon_paths)
+        max_prev_as_of = previous_recon.agg(F.max("as_of_time")).collect()[0][0]
+        if max_prev_as_of is not None:
+            prev_utc = (
+                max_prev_as_of.replace(tzinfo=UTC)
+                if max_prev_as_of.tzinfo is None
+                else max_prev_as_of.astimezone(UTC)
+            )
+            if state.as_of_time < prev_utc and not args.allow_earlier_as_of:
+                raise DataError(
+                    "EARLIER_AS_OF_TIME",
+                    f"Từ chối ghi đè kết quả hiện tại (as_of_time={prev_utc.isoformat()}) "
+                    f"bằng mốc cũ hơn ({state.as_of_time.isoformat()}); "
+                    "dùng --allow-earlier-as-of để cho phép.",
+                    exit_code=EARLIER_AS_OF_EXIT,
+                )
+    else:
+        previous_recon = spark.createDataFrame(
+            [],
+            "dataset_id string, channel string, external_reference string, "
+            "first_seen_at timestamp, resolved_at timestamp",
+        )
     recon_all = state.persist(
         reconciliation.reconcile_with_diagnostics(
             silver_all["transactions"],
@@ -609,6 +643,8 @@ def _build_and_write(
             input_snapshot_id=plan.input_snapshot_id(
                 _input_versions(batches, ordered_receipts, args, with_paths=False)
             ),
+            previous_recon=previous_recon,
+            allow_earlier_as_of=args.allow_earlier_as_of,
         )
     )
     # Fact phân vùng theo business_date: dòng thiếu ngày sẽ mất im lặng khi ghi.
@@ -925,6 +961,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--run-id", help="chỉ dùng cho kiểm thử (run_id đã có object phải bị từ chối)"
     )
     parser.add_argument("--fail-at", choices=FAIL_POINTS, help="chỉ dùng cho kiểm thử")
+    parser.add_argument(
+        "--allow-earlier-as-of",
+        action="store_true",
+        help="Cho phép ghi đè bằng as_of_time cũ hơn snapshot hiện tại (ADR-0006 Q12)",
+    )
     args = parser.parse_args(argv)
     try:
         cfg = load_config(profile=args.profile, env=os.environ)
@@ -946,7 +987,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ERROR_PREFIX + json.dumps({"code": exc.code, "message": str(exc)}, ensure_ascii=False),
             flush=True,
         )
-        return SERVICE_ERROR_EXIT
+        return exc.exit_code
     except CommitError as exc:
         print(
             ERROR_PREFIX

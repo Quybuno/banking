@@ -61,6 +61,8 @@ aqe_enabled = true
 target_file_size_mb = 64
 event_log_enabled = true
 event_log_dir = "data/spark-events"
+# Chế độ chạy Spark: "docker" (host gọi docker compose run spark) hoặc "local" (gọi trực tiếp spark-submit trong container Airflow/Spark).
+execution_mode = "docker"
 
 [producer]
 rate = 0

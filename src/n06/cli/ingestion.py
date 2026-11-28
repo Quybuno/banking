@@ -17,13 +17,23 @@ from typing import TextIO
 from n06.cli.doctor import ExitCode
 from n06.cli.init_local import parse_dotenv_file
 from n06.config import REPO_ROOT, ConfigValidationError, load_config
-from n06.ingestion.launcher import CONTAINER_SOURCE_DIR, host_only_addresses, job_command
+from n06.ingestion.launcher import (
+    CONTAINER_SOURCE_DIR,
+    host_only_addresses,
+    job_command,
+    local_job_command,
+)
 from n06.producer.source import DEFAULT_SOURCE_DIRNAME
 
 STREAM_MODULE = "n06.ingestion.stream_job"
 WAIT_MODULE = "n06.ingestion.wait_job"
 DEFAULT_WAIT_TIMEOUT_SECONDS = 300.0
-_PASSED_THROUGH = {int(ExitCode.OK), int(ExitCode.CONFIG_ERROR), int(ExitCode.SERVICE_ERROR)}
+_PASSED_THROUGH = {
+    int(ExitCode.OK),
+    int(ExitCode.CONFIG_ERROR),
+    int(ExitCode.SERVICE_ERROR),
+    int(ExitCode.EARLIER_AS_OF_ERROR),
+}
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
@@ -66,6 +76,7 @@ def _run_job(
     if use_configured_source and source_dir is None:
         source_dir = Path(cfg.paths.generator_output_dir) / DEFAULT_SOURCE_DIRNAME
     arguments = ["--profile", effective, *job_args]
+    is_local_mode = cfg.spark.execution_mode == "local"
     if source_dir is not None:
         if not source_dir.is_dir():
             return fail(
@@ -73,26 +84,45 @@ def _run_job(
                 "Không có thư mục nguồn (--source-dir hoặc paths.generator_output_dir/source).",
             )
         source_dir = source_dir.resolve()
-        arguments += ["--source-dir", CONTAINER_SOURCE_DIR]
+        arguments += ["--source-dir", str(source_dir) if is_local_mode else CONTAINER_SOURCE_DIR]
     event_log_dir = None
     if cfg.spark.event_log_enabled and not Path(cfg.spark.event_log_dir).is_absolute():
         event_log_dir = REPO_ROOT / cfg.spark.event_log_dir
         event_log_dir.mkdir(parents=True, exist_ok=True)
-    docker = docker_bin or shutil.which("docker")
-    if docker is None:
-        return fail(ExitCode.DOCKER_ERROR, "Không tìm thấy lệnh `docker` trong PATH.")
-    command = job_command(
-        cfg,
-        docker_bin=docker,
-        repo_root=REPO_ROOT,
-        job_module=module,
-        job_args=arguments,
-        env_names=[key for key in merged if key.startswith("N06")],
-        source_dir=source_dir,
-        event_log_dir=event_log_dir,
-    )
+    run_env = {**os.environ, **merged}
+    if is_local_mode:
+        spark_submit = shutil.which("spark-submit", path=run_env.get("PATH")) or (
+            "/opt/spark/bin/spark-submit" if Path("/opt/spark/bin/spark-submit").is_file() else None
+        )
+        if spark_submit is None:
+            return fail(
+                ExitCode.SERVICE_ERROR,
+                "Chế độ spark.execution_mode=local nhưng không tìm thấy spark-submit.",
+            )
+        command = local_job_command(
+            cfg,
+            spark_submit_bin=spark_submit,
+            repo_root=REPO_ROOT,
+            job_module=module,
+            job_args=arguments,
+        )
+        run_env["PYTHONPATH"] = str(REPO_ROOT / "src")
+    else:
+        docker = docker_bin or shutil.which("docker")
+        if docker is None:
+            return fail(ExitCode.DOCKER_ERROR, "Không tìm thấy lệnh `docker` trong PATH.")
+        command = job_command(
+            cfg,
+            docker_bin=docker,
+            repo_root=REPO_ROOT,
+            job_module=module,
+            job_args=arguments,
+            env_names=[key for key in merged if key.startswith("N06")],
+            source_dir=source_dir,
+            event_log_dir=event_log_dir,
+        )
     sys.stdout.flush()
-    result = runner(command, cwd=REPO_ROOT, env={**os.environ, **merged}, check=False)
+    result = runner(command, cwd=REPO_ROOT, env=run_env, check=False)
     code = result.returncode
     return code if code in _PASSED_THROUGH else int(ExitCode.SERVICE_ERROR)
 
