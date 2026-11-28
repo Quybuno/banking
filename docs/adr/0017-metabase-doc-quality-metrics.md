@@ -1,9 +1,11 @@
 # ADR-0017: Cách Metabase đọc `quality_metrics` từ `n06_control`
 
-- Trạng thái: Proposed
+- Trạng thái: Accepted
 - Người viết: C (agent thực hiện T43)
-- Người duyệt: A, B, chủ repo
+- Người duyệt: giám sát (theo ủy quyền chủ repo)
 - Ngày: 2026-11-28
+- Ngày duyệt: 2026-11-29
+- Phương án đã chọn: **Phương án A** (`n06_control_ro` chỉ `SELECT` trên `quality_metrics`)
 - Mục đặc tả liên quan (`docs/spec.md`): Phần I mục 2, mục 6, mục 9; ADR-0013; ADR-0014
 
 ## Bối cảnh và trích dẫn nguyên văn chỗ mâu thuẫn
