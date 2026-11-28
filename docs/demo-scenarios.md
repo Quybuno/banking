@@ -2,44 +2,56 @@
 
 Tài liệu hướng dẫn 5 kịch bản demo cốt lõi bám sát `docs/spec.md` Phần I mục 12 & 15.
 
-> **Lưu ý:** Giả định đã hoàn tất bước khởi tạo môi trường (`uv sync --extra dev`, `n06 init-local --profile demo`, `docker compose --profile core up -d --wait`, `n06 init-local --profile demo --require-buckets`, `n06 doctor --profile demo`).
+> **Lưu ý chung:**
+> - Giả định đã hoàn tất khởi tạo môi trường (`uv sync --extra dev`, `n06 init-local --profile demo`, `docker compose --profile core up -d --wait`, `n06 init-local --profile demo --require-buckets`, `n06 doctor --profile demo`).
+> - Khi chạy `n06 publish` từ máy host tới Kafka trong Docker, dùng `--profile default` (hoặc `--profile demo`) kèm `N06__KAFKA__BOOTSTRAP_SERVERS=localhost:${N06_KAFKA_HOST_PORT:-19092}` (hoặc truyền tường minh `--topic n06.banking.events.v1` khi dùng `--profile test`) để **cùng topic `n06.banking.events.v1`** với `n06 stream`.
+> - Khi chạy `n06 ingest-statements` từ máy host tới MinIO trong Docker, truyền `N06__OBJECT_STORE__ENDPOINT=http://localhost:${N06_MINIO_API_HOST_PORT:-19000}` để trỏ đúng cổng MinIO trên host.
 
 ## Kịch bản 1: Chạy sạch — Mọi khóa đều `MATCHED`
 1. Sinh dữ liệu sạch từ `contracts/N06_INPUT_CONTRACT_V1/config/generator.demo-clean.json`:
    ```bash
    n06 generate --generator-config contracts/N06_INPUT_CONTRACT_V1/config/generator.demo-clean.json --out data/demo-clean
    ```
-2. Đẩy sự kiện lên Kafka, ingest Raw/Bronze và chờ đủ dòng:
+2. Đẩy sự kiện lên Kafka (đúng topic `n06.banking.events.v1`), ingest Raw/Bronze và chờ đủ dòng:
    ```bash
-   n06 publish --profile test --source-dir data/demo-clean/source --allow-non-empty-topic
+   N06__KAFKA__BOOTSTRAP_SERVERS=localhost:19092 \
+     n06 publish --profile default --source-dir data/demo-clean/source --allow-non-empty-topic
    n06 stream --profile default --available-now
    n06 wait-ingestion --profile default --dataset-id n06-demo-clean --source-dir data/demo-clean/source
    ```
-3. Nạp sao kê + `control_report.json` và chạy `backfill`:
+3. Nạp sao kê + `control_report.json` từ host và chạy `process-day` → `load-mart` (hoặc `n06 backfill`):
    ```bash
-   n06 ingest-statements --profile default --source-dir data/demo-clean/source --dataset-id n06-demo-clean --as-of-time 2026-01-05T00:00:00Z
-   n06 backfill --profile default --dataset-id n06-demo-clean --from-date 2026-01-01 --to-date 2026-01-03 --as-of-time 2026-01-05T00:00:00Z
+   N06__OBJECT_STORE__ENDPOINT=http://localhost:19000 \
+     n06 ingest-statements --profile default --source-dir data/demo-clean/source \
+       --dataset-id n06-demo-clean --as-of-time 2026-01-05T00:00:00Z
+   n06 process-day --profile default --dataset-id n06-demo-clean --as-of-time 2026-01-05T00:00:00Z
+   n06 load-mart --profile default --dataset-id n06-demo-clean --from-date 2026-01-01 --to-date 2026-01-03
    ```
-4. **Kỳ vọng:** `reconciliation.status_counts` có 100% `MATCHED`, `quarantine_records = 0`, `key_conflicts = 0`. Chạy lại `n06 backfill` cùng `as_of_time` giữ nguyên kết quả.
+4. **Kỳ vọng:** `N06_PROCESS_DAY_RESULT` báo 100% khóa ở trạng thái `MATCHED`, `quarantine_records = 0`, `key_conflicts = 0`.
 
 ## Kịch bản 2: `demo-faults` — Hiện đủ 8 trạng thái đối soát
-- Dùng cấu hình `contracts/N06_INPUT_CONTRACT_V1/config/generator.demo-faults.json` với `--profile demo` (có policy `[quality]` công khai cho phép cách ly lỗi trong ngưỡng: `max_quarantine_rate_bps = 100`, `max_conflict_count = 50`).
-- Chạy `generate` → `publish` → `stream --available-now` → `wait-ingestion` → `ingest-statements` → `backfill --profile demo --as-of-time 2026-01-04T00:00:00Z`.
-- Kiểm tra bằng truy vấn `sql/dashboard_queries/04_reconciliation_status_breakdown.sql`: hiển thị đầy đủ 8 trạng thái (`MATCHED`, `PENDING`, `MISSING_EXTERNAL`, `MISSING_INTERNAL`, `AMOUNT_MISMATCH`, `CURRENCY_MISMATCH`, `STATUS_MISMATCH`, `DUPLICATE_OR_CONFLICT`).
+- Sinh dữ liệu từ `contracts/N06_INPUT_CONTRACT_V1/config/generator.demo-faults.json` vào `data/demo-faults`.
+- Chạy `publish` (với `N06__KAFKA__BOOTSTRAP_SERVERS=localhost:19092 --profile demo`), `stream --profile demo --available-now`, `wait-ingestion --profile demo`, `ingest-statements` (với `N06__OBJECT_STORE__ENDPOINT=http://localhost:19000 --profile demo --as-of-time 2026-01-04T00:00:00Z`), `process-day --profile demo --as-of-time 2026-01-04T00:00:00Z`, và `load-mart --profile demo`.
+- Kiểm tra bằng `sql/dashboard_queries/04_reconciliation_status_breakdown.sql`: hiển thị đầy đủ 8 trạng thái (`MATCHED`, `PENDING`, `MISSING_EXTERNAL`, `MISSING_INTERNAL`, `AMOUNT_MISMATCH`, `CURRENCY_MISMATCH`, `STATUS_MISMATCH`, `DUPLICATE_OR_CONFLICT`).
 
-## Kịch bản 3: Negative suite vào Quarantine
-- Bộ dữ liệu lỗi nghiêm trọng (JSON hỏng, tiền âm, thiếu trường bắt buộc, bút toán mất cân bằng) được kiểm chứng tự động qua `tests/integration/test_quarantine_pipeline.py`:
+## Kịch bản 3: Negative suite vào Quarantine (kiểm tra cột `error_code`)
+- Dùng dữ liệu chứa bản ghi lỗi từ `contracts/N06_INPUT_CONTRACT_V1/fixtures/negative/` (JSON hỏng, tiền âm, thiếu trường bắt buộc, bút toán mất cân bằng) hoặc tiêm bản ghi lỗi vào luồng ingest với ngưỡng `[quality]` cho phép cách ly (`N06__QUALITY__MAX_QUARANTINE_RATE_BPS=10000`, `N06__QUALITY__REQUIRE_CONTROL_REPORT=false`):
   ```bash
-  pytest tests/integration/test_quarantine_pipeline.py -v
+  # Chạy process-day cho dataset có bản ghi lỗi:
+  N06__QUALITY__MAX_QUARANTINE_RATE_BPS=10000 N06__QUALITY__REQUIRE_CONTROL_REPORT=false \
+    n06 process-day --profile demo --dataset-id <negative-dataset-id> --as-of-time 2026-01-05T00:00:00Z
   ```
-- **Kỳ vọng:** Bản ghi hỏng bị cách ly sang tầng `quarantine/records` kèm `reason_code`, không lọt vào Silver/Gold.
+- **Kỳ vọng:** `N06_PROCESS_DAY_RESULT` báo `quarantine_records > 0`; đọc bảng `quarantine/records` trên MinIO thấy các bản ghi bị loại kèm cột **`error_code`** (`MALFORMED_JSON`, `INVALID_AMOUNT`, `MISSING_REQUIRED_FIELD`, `UNBALANCED_LEDGER`, ...) và không lọt vào `silver/transactions`.
 
 ## Kịch bản 4: Cổng chất lượng chặn publish (`QUALITY_GATE_BLOCKED`)
-- Chạy `n06 process-day` (hoặc `n06 backfill`) trên dataset `demo-faults` nhưng dùng `--profile default` (ngưỡng chặt `max_quarantine_rate_bps = 0`, `max_conflict_count = 0`).
-- **Kỳ vọng:** `process-day` ghi `quality_metrics`, in `N06_PROCESS_DAY_ERROR={"code": "QUALITY_GATE_BLOCKED", ...}`, thoát mã `14`, **không** cập nhật `current_snapshot` và `backfill` dừng ngay, không chạy `load-mart`.
+- `demo-faults` hợp lệ theo `control_report.json` nên không tự bị chặn. Để minh họa cổng chất lượng chặn thật, tạo một bản sao dataset sạch rồi **sửa lệch tổng tiền trong `control_report.json`** (cập nhật lại `sha256` trong `source/manifests/` để qua bước `ingest-statements`), sau đó chạy `n06 process-day --profile default`:
+  ```bash
+  n06 process-day --profile default --dataset-id <tampered-dataset-id> --as-of-time 2026-01-05T00:00:00Z
+  ```
+- **Kỳ vọng:** `process-day` ghi `quality_metrics` vào `n06_control`, in `N06_PROCESS_DAY_ERROR={"code": "QUALITY_GATE_BLOCKED", ...}` (do chênh lệch `control_report` không giải thích được bằng bản ghi bị loại), thoát mã `14`, và **không** cập nhật `current_snapshot`.
 
 ## Kịch bản 5: Ba mốc `as_of_time` (T1 / T2 / T3)
-- Trên cùng dataset có sao kê đến trễ:
-  - **T1** (trong hạn `allowed_lateness_seconds`, chưa có sao kê): các khóa chưa thấy sao kê ở trạng thái `PENDING`.
-  - **T2** (quá hạn `allowed_lateness_seconds`, vẫn chưa có sao kê): chuyển sang `MISSING_EXTERNAL` với `discrepancy_age_seconds > 0`.
-  - **T3** (sau khi sao kê trễ được giao qua `ingest-statements --as-of-time <T3>` và chạy lại `backfill --as-of-time <T3>`): khóa được cập nhật sang `MATCHED` (hoặc sai lệch tương ứng), tổng số match key không tăng sai.
+- Trên cùng dataset có sao kê đến trễ (`demo-faults`):
+  - **T1 (`2026-01-02T12:00:00Z`)**: trong hạn `allowed_lateness_seconds`, các khóa chưa thấy sao kê ở trạng thái `PENDING`.
+  - **T2 (`2026-01-04T00:00:00Z`)**: quá hạn `allowed_lateness_seconds`, chuyển sang `MISSING_EXTERNAL` với `discrepancy_age_seconds > 0`.
+  - **T3 (`2026-01-05T00:00:00Z`)**: nạp thêm sao kê trễ bằng `ingest-statements --as-of-time 2026-01-05T00:00:00Z` và chạy lại `process-day --as-of-time 2026-01-05T00:00:00Z` → `load-mart`: khóa chuyển sang `MATCHED` (hoặc sai lệch tương ứng), tổng số match key không tăng sai.
