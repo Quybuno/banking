@@ -547,6 +547,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cho phép ghi dấu dùng chung cấu hình gốc (ADR-0007 B1).",
     )
     bench_parser.add_argument(
+        "--tx-count",
+        type=_positive_int,
+        default=None,
+        help="Ghi đè số giao dịch của dataset (hữu ích khi chạy smoke E2–E8).",
+    )
+    bench_parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -828,6 +834,7 @@ def main(
             allow_dirty=parsed.allow_dirty,
             share_baseline=parsed.share_baseline,
             generator_config=parsed.generator_config,
+            tx_count=parsed.tx_count,
             as_json=parsed.as_json,
             out=stdout,
         )
