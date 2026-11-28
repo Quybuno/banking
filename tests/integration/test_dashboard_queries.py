@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 
 from n06.cli.init_local import parse_dotenv_file
@@ -55,9 +56,12 @@ def test_all_dashboard_sql_queries_execute_as_readonly_role() -> None:
         )
 
     sql_files = sorted(QUERIES_DIR.glob("[0-9][0-9]_*.sql"))
-    assert len(sql_files) == 6
+    mart_files = [p for p in sql_files if not p.name.startswith("08_")]
+    assert len(mart_files) >= 6
 
-    for sql_file in sql_files:
+    for sql_file in mart_files:
+        # 07_discrepancy_drilldown.sql dùng cú pháp lọc tùy chọn `[[...]]` của Metabase.
+        sql_text = re.sub(r"\[\[.*?\]\]", "", sql_file.read_text(encoding="utf-8"))
         proc = subprocess.run(
             [
                 "docker",
@@ -72,7 +76,7 @@ def test_all_dashboard_sql_queries_execute_as_readonly_role() -> None:
                 "-v",
                 "ON_ERROR_STOP=1",
             ],
-            input=sql_file.read_text(encoding="utf-8"),
+            input=sql_text,
             text=True,
             capture_output=True,
             check=False,

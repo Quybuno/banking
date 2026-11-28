@@ -24,11 +24,11 @@ from tests.harness.oracle import compare_against_oracle, evaluate_snapshot  # no
 
 from n06.reconciliation import ReconStatus  # noqa: E402
 
-# Đủ lớn để mỗi loại lỗi (1 % mỗi loại) rơi vào nhiều ngày; dataset 01/01..03/01.
+# Đủ lớn để mỗi loại lỗi (1 % mỗi loại) rơi vào cả ngày 01/01 lẫn ngày sau; dataset 01/01..02/01.
 OVERRIDES = {
-    "transaction_count": 600,
+    "transaction_count": 800,
     "from_date": "2026-01-01",
-    "to_date": "2026-01-03",
+    "to_date": "2026-01-02",
     "max_offsets": "1000",
 }
 # Sau cutoff của ngày 01/01 (02/01 17:00Z), trước cutoff của ngày 02/01: có cả PENDING và MISSING.
