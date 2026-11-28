@@ -25,7 +25,6 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from enum import IntEnum
 from pathlib import Path
 from typing import Any, TextIO, TypeVar
 from urllib.parse import urlparse, urlsplit
@@ -51,6 +50,7 @@ from n06.config import (
     ConfigValidationError,
     load_config,
 )
+from n06.exit_codes import ExitCode
 from n06.limits import (
     BYTES_PER_GB,
     METHOD_SNAPSHOT,
@@ -63,22 +63,6 @@ from n06.limits import (
 )
 
 CORE_SERVICES = ("kafka", "minio", "postgres", "spark")
-
-
-class ExitCode(IntEnum):
-    """Bảng mã thoát chuẩn của CLI `n06` (đặc tả Phần I mục 10, mục 12 M0)."""
-
-    OK = 0
-    CLI_USAGE_ERROR = 2
-    CONFIG_ERROR = 10
-    PYTHON_ENV_ERROR = 11
-    RESOURCE_ERROR = 12
-    DOCKER_ERROR = 13
-    SERVICE_ERROR = 14
-    KAFKA_DELIVERY_ERROR = 15
-    CAPACITY_ERROR = 16
-    WORKLOAD_UNAVAILABLE = 17
-    EARLIER_AS_OF_ERROR = 18
 
 
 @dataclass(frozen=True)
