@@ -31,6 +31,7 @@ def run_process_day(
     business_dates: Sequence[str] = (),
     run_id: str | None = None,
     fail_at: str | None = None,
+    allow_earlier_as_of: bool = False,
     env: Mapping[str, str] | None = None,
     runner: Runner = subprocess.run,
     docker_bin: str | None = None,
@@ -63,6 +64,8 @@ def run_process_day(
         job_args += ["--run-id", run_id]
     if fail_at is not None:
         job_args += ["--fail-at", fail_at]
+    if allow_earlier_as_of:
+        job_args += ["--allow-earlier-as-of"]
     return _run_job(
         "process-day",
         PROCESS_DAY_MODULE,

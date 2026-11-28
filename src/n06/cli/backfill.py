@@ -44,6 +44,7 @@ def run_backfill(
     env_file: Path | None = None,
     query_name: str | None = None,
     mart_only: bool = False,
+    allow_earlier_as_of: bool = False,
     as_json: bool = False,
     env: Mapping[str, str] | None = None,
     process_day_fn: ProcessDayFn = run_process_day,
@@ -87,6 +88,7 @@ def run_backfill(
 
     process_day_code: int | None = None
     if not mart_only:
+        extra_kwargs = {"allow_earlier_as_of": True} if allow_earlier_as_of else {}
         process_day_code = process_day_fn(
             dataset_id=dataset_id,
             profile=profile,
@@ -96,6 +98,7 @@ def run_backfill(
             business_dates=business_dates,
             env=env,
             out=stream,
+            **extra_kwargs,
         )
         if process_day_code != int(ExitCode.OK):
             emit(

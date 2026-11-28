@@ -23,7 +23,12 @@ from n06.producer.source import DEFAULT_SOURCE_DIRNAME
 STREAM_MODULE = "n06.ingestion.stream_job"
 WAIT_MODULE = "n06.ingestion.wait_job"
 DEFAULT_WAIT_TIMEOUT_SECONDS = 300.0
-_PASSED_THROUGH = {int(ExitCode.OK), int(ExitCode.CONFIG_ERROR), int(ExitCode.SERVICE_ERROR)}
+_PASSED_THROUGH = {
+    int(ExitCode.OK),
+    int(ExitCode.CONFIG_ERROR),
+    int(ExitCode.SERVICE_ERROR),
+    int(ExitCode.EARLIER_AS_OF_ERROR),
+}
 Runner = Callable[..., "subprocess.CompletedProcess[str]"]
 
 
