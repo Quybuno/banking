@@ -78,6 +78,7 @@ class ExitCode(IntEnum):
     KAFKA_DELIVERY_ERROR = 15
     CAPACITY_ERROR = 16
     WORKLOAD_UNAVAILABLE = 17
+    EARLIER_AS_OF_ERROR = 18
 
 
 @dataclass(frozen=True)

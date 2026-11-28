@@ -26,6 +26,8 @@
 | `14` | `SERVICE_ERROR` | Một hoặc nhiều service hạ tầng (`kafka`, `minio`, `postgres`, `spark`) đang tắt, `unhealthy`, không mở được cổng, im lặng, trả sai giao thức hoặc quá hạn; bucket object store thiếu, bị từ chối hoặc không kiểm được |
 | `15` | `KAFKA_DELIVERY_ERROR` | Lỗi giao nhận Kafka khi `publish` (không retry được) |
 | `16` | `CAPACITY_ERROR` | Từ chối vì không đủ dung lượng ổ đĩa, không xác định được ổ chứa dữ liệu, hoặc vượt `limits.max_transactions` (`generate`, `doctor`) |
+| `17` | `WORKLOAD_UNAVAILABLE` | Workload benchmark chưa triển khai hoặc chưa sẵn sàng (`benchmark`) |
+| `18` | `EARLIER_AS_OF_ERROR` | Từ chối ghi đè snapshot đối soát hiện tại bằng `as_of_time` cũ hơn khi chưa truyền `--allow-earlier-as-of` (ADR-0006 Q12) |
 
 ## Bucket object store (T03b, ADR-0002 mục 1)
 

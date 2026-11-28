@@ -25,6 +25,7 @@ from datetime import UTC, date, datetime
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql import functions as F
 
+from n06.cli.doctor import ExitCode
 from n06.config import QUERY_NAME_PATTERN, AppConfig, ConfigValidationError, load_config
 from n06.control import connect_control_db, migrate_up
 from n06.domain import validate_control_report_data
@@ -46,9 +47,9 @@ from n06.storage import (
     generate_run_id,
 )
 
-CONFIG_ERROR_EXIT = 10
-SERVICE_ERROR_EXIT = 14
-EARLIER_AS_OF_EXIT = 18
+CONFIG_ERROR_EXIT = int(ExitCode.CONFIG_ERROR)
+SERVICE_ERROR_EXIT = int(ExitCode.SERVICE_ERROR)
+EARLIER_AS_OF_EXIT = int(ExitCode.EARLIER_AS_OF_ERROR)
 FAIL_POINTS = ("after_write",)
 RESULT_PREFIX = "N06_PROCESS_DAY_RESULT="
 ERROR_PREFIX = "N06_PROCESS_DAY_ERROR="
