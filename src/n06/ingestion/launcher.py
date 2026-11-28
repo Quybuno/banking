@@ -76,3 +76,26 @@ def job_command(
         script,
     ]  # fmt: skip
     return command + list(job_args)
+
+
+def local_job_command(
+    cfg: AppConfig,
+    *,
+    spark_submit_bin: str,
+    repo_root: Path,
+    job_module: str,
+    job_args: Sequence[str],
+) -> list[str]:
+    """Chạy trực tiếp `spark-submit` trong container (client mode, không cần Docker CLI/socket)."""
+    script = str(repo_root / "src" / f"{job_module.replace('.', '/')}.py")
+    return [
+        spark_submit_bin,
+        "--master",
+        cfg.spark.master,
+        "--driver-memory",
+        cfg.spark.driver_memory,
+        "--conf",
+        "spark.ui.enabled=false",
+        script,
+        *job_args,
+    ]

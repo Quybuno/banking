@@ -105,6 +105,7 @@ FIELD_TYPES: dict[str, type] = {
     "spark.target_file_size_mb": int,
     "spark.event_log_enabled": bool,
     "spark.event_log_dir": str,
+    "spark.execution_mode": str,
     "producer.rate": int,
     "producer.key_strategy": str,
     "producer.acks": str,
@@ -232,6 +233,7 @@ class SparkConfig:
     target_file_size_mb: int
     event_log_enabled: bool
     event_log_dir: str
+    execution_mode: str = "docker"
 
 
 @dataclass(frozen=True)
@@ -714,6 +716,13 @@ def validate_config_dict(merged: Mapping[str, Any]) -> AppConfig:
         metabase=pg_configs["metabase"],
     )
 
+    execution_mode = _require_typed(merged, "spark.execution_mode")
+    if execution_mode not in ("docker", "local"):
+        raise ConfigValidationError(
+            "spark.execution_mode",
+            execution_mode,
+            "spark.execution_mode phải là 'docker' hoặc 'local'.",
+        )
     spark = SparkConfig(
         app_name=_require_typed(merged, "spark.app_name"),
         master=_require_typed(merged, "spark.master"),
@@ -737,6 +746,7 @@ def validate_config_dict(merged: Mapping[str, Any]) -> AppConfig:
         ),
         event_log_enabled=_require_typed(merged, "spark.event_log_enabled"),
         event_log_dir=_require_typed(merged, "spark.event_log_dir"),
+        execution_mode=execution_mode,
     )
 
     rate = _require_min_int(
