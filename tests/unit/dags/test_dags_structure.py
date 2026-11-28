@@ -81,3 +81,11 @@ def test_local_execution_mode_invokes_spark_submit_without_docker(tmp_path: Path
     assert code == 0
     assert seen_cmd[0] == str(fake_bin)
     assert "docker" not in seen_cmd[0]
+
+
+def test_orchestration_secrets_do_not_break_other_compose_profiles() -> None:
+    """Compose nội suy cả file: khóa riêng của Airflow không được là biến bắt buộc (`:?`)."""
+    compose = (REPO_ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    for name in ("N06_AIRFLOW_FERNET_KEY", "N06_AIRFLOW_JWT_SECRET"):
+        assert f"${{{name}:?" not in compose, name
+        assert f"${{{name}:-}}" in compose, name

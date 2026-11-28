@@ -8,6 +8,7 @@ Không bao giờ in giá trị secret ra stdout/stderr.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import secrets
@@ -53,6 +54,13 @@ def parse_dotenv_file(path: Path) -> dict[str, str]:
         key, _, val = stripped.partition("=")
         result[key.strip()] = val.strip()
     return result
+
+
+def _random_secret(key: str) -> str:
+    """Secret cục bộ; khóa Fernet phải là 32 byte mã hóa base64 URL-safe (yêu cầu của Airflow)."""
+    if key.endswith("FERNET_KEY"):
+        return base64.urlsafe_b64encode(secrets.token_bytes(32)).decode("ascii")
+    return f"n06_{secrets.token_urlsafe(24)}"
 
 
 def generate_local_env(
@@ -109,7 +117,7 @@ def generate_local_env(
             continue
 
         if clean_val.startswith("CHANGE_ME_"):
-            random_secret = f"n06_{secrets.token_urlsafe(24)}"
+            random_secret = _random_secret(clean_key)
             output_lines.append(f"{clean_key}={random_secret}")
             generated_keys.append(clean_key)
         else:

@@ -169,9 +169,16 @@ services:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: "postgresql+psycopg://${N06_POSTGRES_AIRFLOW_USER:-n06_airflow_user}:${N06_POSTGRES_AIRFLOW_PASSWORD:?N06_POSTGRES_AIRFLOW_PASSWORD is required in .env}@postgres:5432/${N06_POSTGRES_AIRFLOW_DB:-n06_airflow}"
       AIRFLOW__CORE__EXECUTOR: "LocalExecutor"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      AIRFLOW__CORE__FERNET_KEY: "${N06_AIRFLOW_FERNET_KEY:?N06_AIRFLOW_FERNET_KEY is required in .env}"
-      AIRFLOW__API_AUTH__JWT_SECRET: "${N06_AIRFLOW_JWT_SECRET:?N06_AIRFLOW_JWT_SECRET is required in .env}"
-    command: ["airflow", "db", "migrate"]
+      AIRFLOW__CORE__FERNET_KEY: "${N06_AIRFLOW_FERNET_KEY:-}"
+      AIRFLOW__API_AUTH__JWT_SECRET: "${N06_AIRFLOW_JWT_SECRET:-}"
+    # Kiểm ở đây thay vì `:?` để profile khác không đòi hai khóa Airflow.
+    command:
+      - bash
+      - -c
+      - >-
+        test -n "$$AIRFLOW__CORE__FERNET_KEY" && test -n "$$AIRFLOW__API_AUTH__JWT_SECRET" ||
+        { echo "Thiếu N06_AIRFLOW_FERNET_KEY hoặc N06_AIRFLOW_JWT_SECRET trong .env" >&2; exit 1; };
+        exec airflow db migrate
     depends_on:
       postgres:
         condition: service_healthy
@@ -191,8 +198,8 @@ services:
       AIRFLOW__CORE__EXECUTOR: "LocalExecutor"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DEFAULT_TIMEZONE: "Asia/Ho_Chi_Minh"
-      AIRFLOW__CORE__FERNET_KEY: "${N06_AIRFLOW_FERNET_KEY:?N06_AIRFLOW_FERNET_KEY is required in .env}"
-      AIRFLOW__API_AUTH__JWT_SECRET: "${N06_AIRFLOW_JWT_SECRET:?N06_AIRFLOW_JWT_SECRET is required in .env}"
+      AIRFLOW__CORE__FERNET_KEY: "${N06_AIRFLOW_FERNET_KEY:-}"
+      AIRFLOW__API_AUTH__JWT_SECRET: "${N06_AIRFLOW_JWT_SECRET:-}"
       AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: "admin:admin"
       AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: "/opt/airflow/simple_auth_passwords.json"
     command: ["airflow", "api-server", "--port", "8080"]
@@ -226,8 +233,8 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DEFAULT_TIMEZONE: "Asia/Ho_Chi_Minh"
       AIRFLOW__CORE__PARALLELISM: "${N06_AIRFLOW_PARALLELISM:-1}"
-      AIRFLOW__CORE__FERNET_KEY: "${N06_AIRFLOW_FERNET_KEY:?N06_AIRFLOW_FERNET_KEY is required in .env}"
-      AIRFLOW__API_AUTH__JWT_SECRET: "${N06_AIRFLOW_JWT_SECRET:?N06_AIRFLOW_JWT_SECRET is required in .env}"
+      AIRFLOW__CORE__FERNET_KEY: "${N06_AIRFLOW_FERNET_KEY:-}"
+      AIRFLOW__API_AUTH__JWT_SECRET: "${N06_AIRFLOW_JWT_SECRET:-}"
       AIRFLOW__CORE__EXECUTION_API_SERVER_URL: "http://airflow-api-server:8080/execution/"
       N06__SPARK__EXECUTION_MODE: "local"
       N06__SPARK__MASTER: "${N06_AIRFLOW_SPARK_MASTER:-local[2]}"
@@ -271,8 +278,8 @@ services:
       AIRFLOW__CORE__EXECUTOR: "LocalExecutor"
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__CORE__DEFAULT_TIMEZONE: "Asia/Ho_Chi_Minh"
-      AIRFLOW__CORE__FERNET_KEY: "${N06_AIRFLOW_FERNET_KEY:?N06_AIRFLOW_FERNET_KEY is required in .env}"
-      AIRFLOW__API_AUTH__JWT_SECRET: "${N06_AIRFLOW_JWT_SECRET:?N06_AIRFLOW_JWT_SECRET is required in .env}"
+      AIRFLOW__CORE__FERNET_KEY: "${N06_AIRFLOW_FERNET_KEY:-}"
+      AIRFLOW__API_AUTH__JWT_SECRET: "${N06_AIRFLOW_JWT_SECRET:-}"
     command: ["airflow", "dag-processor"]
     volumes:
       - n06_airflow_logs:/opt/airflow/logs
