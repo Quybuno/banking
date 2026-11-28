@@ -29,6 +29,7 @@ AS_OF_EXPR = (
     "{{ params.as_of_time or "
     '(data_interval_end.in_timezone("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")) }}'
 )
+BUSINESS_DATE_EXPR = '{{ logical_date.in_timezone("Asia/Ho_Chi_Minh").strftime("%Y-%m-%d") }}'
 
 with DAG(
     dag_id="n06_daily_pipeline",
@@ -76,7 +77,7 @@ with DAG(
             "n06 process-day "
             "--profile '{{ params.profile }}' "
             "--dataset-id '{{ params.dataset_id }}' "
-            "--business-date '{{ ds }}' "
+            f"--business-date '{BUSINESS_DATE_EXPR}' "
             '--as-of-time "$AS_OF"'
         ),
     )
@@ -87,8 +88,8 @@ with DAG(
             "n06 load-mart "
             "--profile '{{ params.profile }}' "
             "--dataset-id '{{ params.dataset_id }}' "
-            "--from-date '{{ ds }}' "
-            "--to-date '{{ ds }}'"
+            f"--from-date '{BUSINESS_DATE_EXPR}' "
+            f"--to-date '{BUSINESS_DATE_EXPR}'"
         ),
     )
 
