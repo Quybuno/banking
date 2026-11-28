@@ -137,6 +137,11 @@ flowchart LR
 - **Báo cáo kiểm thử (trung thực PASS / NOT_RUN):** [`docs/test-report.md`](docs/test-report.md)
 - **Truy vấn dashboard & hướng dẫn Metabase thủ công:** [`sql/dashboard_queries/README.md`](sql/dashboard_queries/README.md)
 
+## Điều phối Airflow (T60) & Drill-down / Runbook (T62)
+
+- **Airflow (`profile orchestration`, T60):** Image `n06-airflow:3.4.0-py311` dựng từ `n06-spark:3.5.8-py311` (`infra/airflow/Dockerfile`), hai DAG `dags/n06_daily_pipeline.py` và `dags/n06_backfill_pipeline.py` gọi CLI `n06` qua `BashOperator` (không mount Docker socket, không chép logic Spark). Bật bằng `docker compose --profile core --profile orchestration up -d --wait` (dừng `bi` trước để đủ RAM).
+- **Drill-down & Runbook (T62):** Truy vấn `sql/dashboard_queries/07_discrepancy_drilldown.sql` truy vết từ một sai lệch tới giao dịch, 2 role `dim_account` và `source_pointers`; quy trình restart/backfill/late statement nằm trong [`docs/runbook.md`](docs/runbook.md).
+
 ## Kiểm tra hiện có
 
 ```bash
