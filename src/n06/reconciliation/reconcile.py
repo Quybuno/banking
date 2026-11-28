@@ -223,6 +223,7 @@ def reconcile_with_diagnostics(
     run_id: str,
     input_snapshot_id: str,
     previous_recon: DataFrame | None = None,
+    allow_earlier_as_of: bool = False,
 ) -> DataFrame:
     """Như `reconcile` nhưng giữ thêm `cutoff_time`, `business_date_disagrees`, `age_clamped`."""
     if not run_id.strip() or not input_snapshot_id.strip():
@@ -332,9 +333,23 @@ def reconcile_with_diagnostics(
             F.col("resolved_at").cast("timestamp").alias("_prev_resolved_at"),
         ).dropDuplicates(["dataset_id", "channel", "external_reference"])
         stage5 = stage4.join(prev, on=["dataset_id", "channel", "external_reference"], how="left")
-        first_seen_col = F.coalesce(F.col("_prev_first_seen_at"), as_of)
+        is_matched = F.col("recon_status") == F.lit(ReconStatus.MATCHED.value)
+        if allow_earlier_as_of:
+            existing_first = F.least(F.col("_prev_first_seen_at"), as_of)
+        else:
+            existing_first = F.col("_prev_first_seen_at")
+        # ADR-0006 Q9 & Q12:
+        # - Khóa MATCHED ngay lần đầu -> first_seen_at = NULL, resolved_at = NULL.
+        # - Lần đầu lệch (kể cả PENDING) -> first_seen_at = as_of_time, giữ nguyên sau đó.
+        # - Lần đầu chuyển sang MATCHED sau khi có first_seen_at -> resolved_at = as_of_time.
+        # - Khóa lệch lại (reopened) -> resolved_at = NULL, first_seen_at giữ nguyên.
+        first_seen_col = (
+            F.when(F.col("_prev_first_seen_at").isNotNull(), existing_first)
+            .when(~is_matched, as_of)
+            .otherwise(F.lit(None).cast("timestamp"))
+        )
         resolved_col = F.when(
-            F.col("recon_status") == F.lit(ReconStatus.MATCHED.value),
+            is_matched & first_seen_col.isNotNull(),
             F.coalesce(F.col("_prev_resolved_at"), as_of),
         ).otherwise(F.lit(None).cast("timestamp"))
     else:

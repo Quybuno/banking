@@ -96,6 +96,93 @@ try:
     assert m2[("acc-b", "2026-01-01")]["closing_balance_minor"] == 57000
     assert m2[("acc-b", "2026-01-02")]["opening_balance_minor"] == 57000
     assert m2[("acc-b", "2026-01-02")]["closing_balance_minor"] == 56000
+
+    # Kiểm ADR-0006 Q9/Q12: khóa mở lại (reopened) -> resolved_at về NULL, first_seen_at giữ nguyên;
+    # và allow_earlier_as_of=True -> first_seen_at = min(hiện có, as_of_time mới).
+    from datetime import UTC, datetime
+    from n06.reconciliation import ReconciliationSettings, reconcile as recon_mod
+    from n06.reconciliation.rules import KEY_CONFLICT_COLUMNS
+    from pyspark.sql import functions as F
+
+    settings = ReconciliationSettings.from_config(cfg)
+    empty_kc = spark.createDataFrame(
+        [],
+        "dataset_id string, channel string, external_reference string, "
+        "business_date date, conflict_code string, entity string, business_key string, "
+        "source_pointers array<string>",
+    ).select(*KEY_CONFLICT_COLUMNS)
+    t_schema = (
+        "dataset_id string, transaction_id string, external_reference string, channel string, "
+        "account_from string, account_to string, amount_minor long, currency string, "
+        "status string, transaction_type string, event_time timestamp, business_date date, "
+        "first_event_id string, event_ids array<string>, replay_count int, "
+        "source_pointers array<string>, first_kafka_timestamp timestamp, "
+        "first_ingested_at timestamp, run_id string"
+    )
+    s_schema = (
+        "dataset_id string, statement_record_id string, external_reference string, channel string, "
+        "amount_minor long, currency string, status string, event_time timestamp, "
+        "business_date date, available_at timestamp, file_available_at timestamp, "
+        "delivery_order int, source_file string, source_sha256 string, "
+        "source_line long, run_id string"
+    )
+    t1 = datetime(2026, 1, 2, 4, 0, 0, tzinfo=UTC)
+    t2 = datetime(2026, 1, 2, 18, 0, 0, tzinfo=UTC)
+    t3 = datetime(2026, 1, 3, 1, 0, 0, tzinfo=UTC)
+    t0 = datetime(2026, 1, 2, 2, 0, 0, tzinfo=UTC)
+    ev_t = datetime(2026, 1, 1, 1, 0, 0, tzinfo=UTC)
+    tx_df = spark.createDataFrame(
+        [(
+            "ds-r", "tx-1", "REF-REOPEN", "SIM_CHANNEL_A", "a", "b", 500, "VND", "SUCCESS",
+            "TRANSFER", ev_t, date(2026, 1, 1), "e1", ["e1"], 1, ["p1"], ev_t, ev_t, "r1",
+        )],
+        t_schema,
+    )
+    empty_st = spark.createDataFrame([], s_schema)
+    match_st = spark.createDataFrame(
+        [(
+            "ds-r", "st-1", "REF-REOPEN", "SIM_CHANNEL_A", 500, "VND", "SUCCESS",
+            ev_t, date(2026, 1, 1), ev_t, ev_t, 0, "f", "sha", 1, "r1",
+        )],
+        s_schema,
+    )
+    bad_st = spark.createDataFrame(
+        [(
+            "ds-r", "st-1", "REF-REOPEN", "SIM_CHANNEL_A", 999, "VND", "SUCCESS",
+            ev_t, date(2026, 1, 1), ev_t, ev_t, 0, "f", "sha", 1, "r1",
+        )],
+        s_schema,
+    )
+    empty_prev = spark.createDataFrame(
+        [],
+        "dataset_id string, channel string, external_reference string, "
+        "first_seen_at timestamp, resolved_at timestamp",
+    )
+    r_pend = recon_mod.reconcile_with_diagnostics(
+        tx_df, empty_st, empty_kc, as_of_time=t1, settings=settings,
+        run_id="r1", input_snapshot_id="i1", previous_recon=empty_prev,
+    )
+    r_match = recon_mod.reconcile_with_diagnostics(
+        tx_df, match_st, empty_kc, as_of_time=t2, settings=settings,
+        run_id="r2", input_snapshot_id="i2", previous_recon=r_pend,
+    )
+    r_reopen = recon_mod.reconcile_with_diagnostics(
+        tx_df, bad_st, empty_kc, as_of_time=t3, settings=settings,
+        run_id="r3", input_snapshot_id="i3", previous_recon=r_match,
+    )
+    row_reopen = r_reopen.collect()[0]
+    assert row_reopen["recon_status"] == "AMOUNT_MISMATCH"
+    assert row_reopen["first_seen_at"].replace(tzinfo=UTC) == t1
+    assert row_reopen["resolved_at"] is None
+
+    # allow_earlier_as_of=True -> first_seen_at = min(t1, t0) = t0
+    r_earlier = recon_mod.reconcile_with_diagnostics(
+        tx_df, bad_st, empty_kc, as_of_time=t0, settings=settings,
+        run_id="r4", input_snapshot_id="i4", previous_recon=r_reopen,
+        allow_earlier_as_of=True,
+    )
+    row_earlier = r_earlier.collect()[0]
+    assert row_earlier["first_seen_at"].replace(tzinfo=UTC) == t0
     print("N06_T61_LEDGER_OK=1")
 finally:
     spark.stop()
@@ -170,6 +257,8 @@ def test_t61_late_statement_updates_published_mart_and_preserves_timestamps(
             ).strip()
         )
         assert cnt1 == 13
+        # Khóa khớp ngay lần đầu (REF-T001): cả first_seen_at và resolved_at đều NULL (Q9).
+        assert _query_recon(mart_runner, "REF-T001") == ("MATCHED", "", "")
         assert _query_recon(mart_runner, "REF-T007") == ("PENDING", early, "")
         assert _query_recon(mart_runner, "REF-T008") == ("PENDING", early, "")
 
@@ -235,9 +324,15 @@ def test_t61_late_statement_updates_published_mart_and_preserves_timestamps(
             ).strip()
         )
         assert cnt3 == 13
-        # first_seen_at và resolved_at không bị reset khi chạy lại!
+        # first_seen_at và resolved_at không bị reset khi chạy lại; REF-T001 vẫn NULL cả hai!
+        assert _query_recon(mart_runner, "REF-T001") == ("MATCHED", "", "")
         assert _query_recon(mart_runner, "REF-T007") == ("MATCHED", early, mid)
         assert _query_recon(mart_runner, "REF-T008") == ("MATCHED", early, late)
+
+        # 4) ADR-0006 Q12: chạy mốc cũ hơn (early < late) mà không có cờ -> bị từ chối mã 18.
+        rejected = acceptance_stack.process_day(as_of=early)
+        assert rejected.returncode == 18, rejected.stdout[-2000:] + rejected.stderr[-2000:]
+        assert "EARLIER_AS_OF_TIME" in rejected.stdout
     finally:
         mart_runner(
             f"DELETE FROM fact_daily_balances WHERE dataset_id = '{DATASET_ID}';"
