@@ -245,3 +245,37 @@ def test_p0_variants_for_e3_e4_e5() -> None:
     assert [v.var_val for v in e7_vars] == ["no_repartition", "repartition"]
     e8_vars = reg.get("E8").variants_fn(cfg, None, 1000)  # type: ignore[misc]
     assert [v.var_val for v in e8_vars] == ["spark", "duckdb"]
+
+
+def test_evaluate_run_counting_uses_swap_delta_adr0019() -> None:
+    from n06.observability.results import evaluate_run_counting
+
+    # Swap nền có sẵn (2700 -> 2740, delta = 40 <= 64) vẫn được đếm
+    ok, reason = evaluate_run_counting(
+        phase="measured",
+        status="ok",
+        correctness_ok=True,
+        swap_start_mb=2700.0,
+        swap_peak_mb=2740.0,
+        noise_max_swap_delta_mb=64,
+        ram_available_start_mb=4200.0,
+        driver_memory_mb=2048.0,
+        noise_overhead_mb=2048,
+    )
+    assert ok is True
+    assert reason is None
+
+    # Swap tăng vượt ngưỡng (2700 -> 2770, delta = 70 > 64) bị loại "noise"
+    ok2, reason2 = evaluate_run_counting(
+        phase="measured",
+        status="ok",
+        correctness_ok=True,
+        swap_start_mb=2700.0,
+        swap_peak_mb=2770.0,
+        noise_max_swap_delta_mb=64,
+        ram_available_start_mb=4200.0,
+        driver_memory_mb=2048.0,
+        noise_overhead_mb=2048,
+    )
+    assert ok2 is False
+    assert reason2 == "noise"

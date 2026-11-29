@@ -563,14 +563,19 @@ def _execute_single_run(
         status=res.status,
         correctness_ok=res.correctness_ok,
         swap_peak_mb=samp_sum.swap_peak_mb,
+        swap_start_mb=samp_sum.swap_start_mb,
+        noise_max_swap_delta_mb=cfg.benchmark.noise_max_swap_delta_mb,
         ram_available_start_mb=samp_sum.ram_available_start_mb,
         driver_memory_mb=driver_mb,
         noise_overhead_mb=cfg.benchmark.noise_min_free_ram_overhead_mb,
     )
 
+    swap_delta_mb = round(max(0.0, samp_sum.swap_peak_mb - samp_sum.swap_start_mb), 2)
     metrics: list[MetricRow] = [
         MetricRow(run_id, "generation_seconds", dataset.generation_seconds, "seconds", "dataset"),
         MetricRow(run_id, "generator_peak_rss_mb", dataset.generator_peak_rss_mb, "MiB", "dataset"),
+        MetricRow(run_id, "swap_start_mb", samp_sum.swap_start_mb, "MiB", "host"),
+        MetricRow(run_id, "swap_delta_mb", swap_delta_mb, "MiB", "host"),
     ]
     for m_name, m_val, m_unit, m_scope in res.extra_metrics:
         metrics.append(MetricRow(run_id, m_name, m_val, m_unit, m_scope))

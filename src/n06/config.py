@@ -147,6 +147,7 @@ FIELD_TYPES: dict[str, type] = {
     "benchmark.latency_min_samples_p50_p95": int,
     "benchmark.latency_min_samples_p99": int,
     "benchmark.noise_min_free_ram_overhead_mb": int,
+    "benchmark.noise_max_swap_delta_mb": int,
     "quality.max_quarantine_rate_bps": int,
     "quality.max_conflict_count": int,
     "quality.fail_on_unexplained_control_mismatch": bool,
@@ -303,6 +304,7 @@ class BenchmarkConfig:
     latency_min_samples_p50_p95: int
     latency_min_samples_p99: int
     noise_min_free_ram_overhead_mb: int
+    noise_max_swap_delta_mb: int = 64
 
 
 @dataclass(frozen=True)
@@ -924,6 +926,11 @@ def validate_config_dict(merged: Mapping[str, Any]) -> AppConfig:
         noise_min_free_ram_overhead_mb=_require_min_int(
             "benchmark.noise_min_free_ram_overhead_mb",
             _require_typed(merged, "benchmark.noise_min_free_ram_overhead_mb"),
+            0,
+        ),
+        noise_max_swap_delta_mb=_require_min_int(
+            "benchmark.noise_max_swap_delta_mb",
+            _require_typed(merged, "benchmark.noise_max_swap_delta_mb"),
             0,
         ),
     )

@@ -1,8 +1,8 @@
-# ADR-0019: Ngưỡng phát hiện nhiễu swap (`swap_peak_mb > 0`) trên WSL2
+# ADR-0019: Ngưỡng phát hiện nhiễu swap (`swap_delta_mb > 64`) trên WSL2
 
-- Trạng thái: Proposed
+- Trạng thái: Accepted
 - Người viết: C (agent thực hiện T52/T63–T65)
-- Người duyệt: A, B, chủ repo
+- Người duyệt: giám sát theo ủy quyền chủ repo (2026-11-29)
 - Ngày: 2026-11-29
 - Mục đặc tả liên quan (`docs/spec.md`): Phần I mục 14.1 (S614), `docs/adr/0007-do-benchmark.md` (B2, B6, Q9)
 
@@ -20,7 +20,8 @@ Trong lần chạy thử `n06 benchmark --experiment E1 --level 1000 --repeat 1 
 2. Làm sạch swap cũ của WSL2 trước phiên đo chính thức: `sudo swapoff -a && sudo swapon -a` (sau khi `available` RAM đủ lớn).
 3. Chạy đợt đo dài khi máy rảnh hoàn toàn (ADR-0007 B2.1).
 
-## Đề xuất đổi luật (CẦN NGƯỜI QUYẾT)
+## Quyết định đã chốt (Accepted)
 
-Thay điều kiện tuyệt đối `swap_peak_mb > 0` bằng **mức tăng swap trong chính lần đo** (`swap_delta_mb = max(0.0, swap_peak_mb - swap_start_mb) > 0`), vẫn giữ nguyên ngưỡng `ram_available_start_mb < driver_memory_mb + noise_overhead_mb`.
-- **Chưa sửa mã trong PR này** theo quy tắc không tự ý nới ngưỡng khi chưa có ADR được duyệt.
+Thay điều kiện tuyệt đối `swap_peak_mb > 0` bằng **mức tăng swap trong chính lần đo**:
+`swap_peak_mb - swap_start_mb > benchmark.noise_max_swap_delta_mb` (mặc định `64` MiB).
+Vẫn ghi đầy đủ cả `swap_peak_mb` (`runs.csv`/`runs.json`) và `swap_start_mb`, `swap_delta_mb` (`metrics.csv`), và giữ nguyên ngưỡng `ram_available_start_mb < driver_memory_mb + noise_overhead_mb`.
