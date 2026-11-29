@@ -110,10 +110,16 @@ def test_each_injected_error_shows_up_as_a_status(
 ) -> None:
     as_of, result, rows = run
     seen = {r["recon_status"] for r in rows}
-    expected = {s.value for s in ReconStatus}
+    every = {s.value for s in ReconStatus}
     if as_of == AS_OF_LATE:
-        expected.discard(ReconStatus.PENDING.value)  # mọi khóa đã quá hạn
-    assert seen == expected, result["reconciliation"]
+        # Mọi khóa đã quá hạn: đủ mọi trạng thái trừ PENDING.
+        assert seen == every - {ReconStatus.PENDING.value}, result["reconciliation"]
+    else:
+        # Ngày nào mang khóa thiếu phía phụ thuộc `dataset_id` ngẫu nhiên của lần test: ở mốc giữa
+        # chỉ ngày 01/01 đã quá hạn nên MISSING_* có thể chưa xuất hiện (xác suất vài phần trăm).
+        # Đúng sai từng khóa đã do oracle kiểm ở test trên.
+        overdue_only = {ReconStatus.MISSING_EXTERNAL.value, ReconStatus.MISSING_INTERNAL.value}
+        assert every - overdue_only <= seen, result["reconciliation"]
     # Khóa lệch thuộc tính giữ đủ giá trị hai phía để trình bày.
     for row in rows:
         if row["recon_status"] == ReconStatus.AMOUNT_MISMATCH.value:

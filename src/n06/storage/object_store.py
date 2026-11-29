@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from urllib.parse import quote, urlparse
+from xml.etree import ElementTree
 
 from n06.config import DEFAULT_CONFIG_DIR, AppConfig, load_config
 
@@ -368,6 +369,107 @@ def _send_request(
         )
     finally:
         connection.close()
+
+
+def _signed_get(
+    target: ObjectStoreTarget,
+    path: str,
+    query: Sequence[tuple[str, str]],
+    sink: Callable[[bytes], object],
+    *,
+    timeout: float,
+    now: Callable[[], datetime],
+) -> None:
+    """GET có ký tới `path` (chưa mã hóa); đẩy thân trả về cho `sink`; lỗi thì ném ngoại lệ."""
+    amz_date = now().astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    headers = {
+        "host": target.netloc,
+        "x-amz-content-sha256": EMPTY_PAYLOAD_SHA256,
+        "x-amz-date": amz_date,
+    }
+    headers["Authorization"] = authorization_header(
+        access_key=target.access_key,
+        secret_key=target.secret_key,
+        region=target.region,
+        amz_date=amz_date,
+        method="GET",
+        path=path,
+        query=query,
+        headers=headers,
+        payload_sha256=EMPTY_PAYLOAD_SHA256,
+    )
+    url = quote(path, safe="/")
+    if query:
+        pairs = sorted((quote(k, safe=""), quote(v, safe="")) for k, v in query)
+        url += "?" + "&".join(f"{k}={v}" for k, v in pairs)
+    connection_class = (
+        http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    )
+    connection = connection_class(target.host, target.port, timeout=timeout)
+    try:
+        connection.putrequest("GET", url, skip_host=True)
+        for name, value in headers.items():
+            connection.putheader(name, value)
+        connection.endheaders()
+        response = connection.getresponse()
+        if response.status != 200:
+            body = response.read(_MAX_ERROR_BODY_BYTES)
+            match = _S3_ERROR_CODE_PATTERN.search(body)
+            code = match.group(1).decode("ascii") if match else "?"
+            raise ObjectStoreError(f"GET {path} trả HTTP {response.status} ({code}).")
+        while chunk := response.read(_STREAM_CHUNK_BYTES):
+            sink(chunk)
+    except (OSError, http.client.HTTPException) as exc:
+        raise ObjectStoreError(f"GET {path} lỗi kết nối: {type(exc).__name__}.") from exc
+    finally:
+        connection.close()
+
+
+def list_objects(
+    target: ObjectStoreTarget,
+    bucket: str,
+    prefix: str,
+    *,
+    timeout: float = 30.0,
+    now: Callable[[], datetime] = _utc_now,
+) -> list[tuple[str, int]]:
+    """`(key, số byte)` của mọi object dưới `prefix` (ListObjectsV2, đi hết các trang)."""
+    found: list[tuple[str, int]] = []
+    token: str | None = None
+    while True:
+        query = [("list-type", "2"), ("prefix", prefix)]
+        if token is not None:
+            query.append(("continuation-token", token))
+        body = bytearray()
+        _signed_get(target, f"/{bucket}", query, body.extend, timeout=timeout, now=now)
+        root = ElementTree.fromstring(bytes(body))
+        ns = root.tag.split("}", 1)[0] + "}" if root.tag.startswith("{") else ""
+        for item in root.findall(f"{ns}Contents"):
+            key = item.findtext(f"{ns}Key")
+            size = item.findtext(f"{ns}Size")
+            if key is None or size is None:
+                raise ObjectStoreError(f"Danh sách object của {prefix} thiếu Key hoặc Size.")
+            found.append((key, int(size)))
+        if root.findtext(f"{ns}IsTruncated") != "true":
+            return found
+        token = root.findtext(f"{ns}NextContinuationToken")
+        if not token:
+            raise ObjectStoreError(f"Danh sách object của {prefix} bị cắt mà không có token.")
+
+
+def get_object_to_file(
+    target: ObjectStoreTarget,
+    bucket: str,
+    key: str,
+    destination: Path,
+    *,
+    timeout: float = 300.0,
+    now: Callable[[], datetime] = _utc_now,
+) -> None:
+    """Tải một object về `destination` theo luồng."""
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with destination.open("wb") as handle:
+        _signed_get(target, f"/{bucket}/{key}", (), handle.write, timeout=timeout, now=now)
 
 
 def _send(

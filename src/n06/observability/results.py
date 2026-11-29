@@ -178,15 +178,17 @@ def evaluate_run_counting(
     ram_available_start_mb: float,
     driver_memory_mb: float,
     noise_overhead_mb: int,
+    swap_start_mb: float = 0.0,
+    noise_max_swap_delta_mb: int = 64,
 ) -> tuple[bool, str | None]:
-    """Quy tắc đếm lần chạy theo ADR-0007 B6 và Q9."""
+    """Quy tắc đếm lần chạy theo ADR-0007 B6, Q9 và ADR-0019."""
     if phase == "warmup":
         return False, "warmup"
     if status == "error":
         return False, "error"
     if status == "invalid" or not correctness_ok:
         return False, "invalid"
-    if swap_peak_mb > 0:
+    if (swap_peak_mb - swap_start_mb) > noise_max_swap_delta_mb:
         return False, "noise"
     if ram_available_start_mb < (driver_memory_mb + noise_overhead_mb):
         return False, "noise"

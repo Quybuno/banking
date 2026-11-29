@@ -94,6 +94,7 @@ class SamplerSummary:
     ram_available_start_mb: float
     sample_count: int
     container_peaks: dict[str, dict[str, float]]
+    swap_start_mb: float = 0.0
 
 
 def parse_mem_size_to_mb(raw: str) -> float:
@@ -395,6 +396,7 @@ class ResourceSampler:
             ram_avg_mb=round(sum(rams) / len(rams), 2),
             ram_scope=ram_scope,
             swap_peak_mb=round(max(swaps), 2),
+            swap_start_mb=round(items[0].host_swap_used_mb, 2),
             ram_available_start_mb=items[0].host_ram_available_mb,
             sample_count=len(items),
             container_peaks=container_peaks,

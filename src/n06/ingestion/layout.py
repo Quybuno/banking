@@ -38,6 +38,11 @@ def bronze_entity_uri(bronze_uri: str, entity: str) -> str:
     return f"{bronze_uri}entity={entity}/"
 
 
+def benchmark_uri(cfg: AppConfig, *parts: str) -> str:
+    """Thư mục dưới `paths.benchmark_prefix` (ADR-0002 mục 5)."""
+    return _uri(cfg, cfg.paths.benchmark_prefix, *parts)
+
+
 def checkpoint_uri(cfg: AppConfig, query_name: str) -> str:
     return _uri(cfg, cfg.paths.checkpoints_prefix, query_name)
 
