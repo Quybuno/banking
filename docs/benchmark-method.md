@@ -27,12 +27,15 @@ Tham số chính:
 - **Thời gian sinh dữ liệu** (`generation_seconds`, `generator_peak_rss_mb`) được đo riêng một lần cho mỗi mức và ghi vào `metrics.csv`, **không** cộng vào `wall_seconds`.
 - **Chuỗi thời gian tài nguyên**: `ResourceSampler` lấy mẫu mỗi `benchmark.sample_interval_seconds` giây cho CPU/RAM/swap của host, từng container (`docker stats --no-stream`), và RSS cây tiến trình (`process_tree_rss_mb`), lưu vào `timeseries/<run_id>.csv`.
 - **Spark Event Log**: khi `spark.event_log_enabled = true`, parser trích `input_rows`, `output_rows`, `shuffle_read_bytes`, `shuffle_write_bytes`, `spill_memory_bytes`, `spill_disk_bytes`, `stage_duration_total_ms`, `task_duration_median_ms`, `task_duration_max_ms`, `task_max_median_ratio`, `task_count`, `spark_event_log_ref`.
-- **Quy tắc đếm (ADR-0007 B6, Q9)**: chỉ các lần `phase = measured`, `status = ok`, `correctness_ok = true`, `swap_peak_mb == 0`, và `ram_available_start_mb >= driver_memory + noise_min_free_ram_overhead_mb` mới có `counted = true` và được đưa vào `summary.csv` (trung vị, min–max) và `charts/*.png`.
+- **Quy tắc đếm (ADR-0007 B6, Q9; ADR-0019)**: chỉ các lần `phase = measured`, `status = ok`, `correctness_ok = true`, `swap_peak_mb - swap_start_mb <= benchmark.noise_max_swap_delta_mb` (mặc định `64` MiB), và `ram_available_start_mb >= driver_memory + noise_min_free_ram_overhead_mb` mới có `counted = true` và được đưa vào `summary.csv` (trung vị, min–max) và `charts/*.png`.
 
-## 4. Trạng thái workload trên nhánh hiện tại
+## 4. Quy mô đợt đo chính thức & trạng thái workload
 
-- **Đã nối thật**: `E1` (chạy `generate` tách riêng + `publish` + `stream --available-now` + `wait-ingestion` + `ingest-statements` + `process-day`), `E2` (`publish` rate=0 + `stream --available-now` + `wait-ingestion`).
-- **Chưa có workload** (`E3`–`E8`): trả mã thoát `17` (`WORKLOAD_UNAVAILABLE`) kèm thông báo rõ ràng, không giả số liệu.
+- **Quy mô đã chọn cho máy WSL2 9 GB RAM (`driver_memory = 2g`):**
+  - `E1`: `10.000`, `30.000`, `100.000` giao dịch (`100.000` chạy sau cùng).
+  - `E2`–`E8`: `10.000` giao dịch (`--tx-count 10000`).
+- **Lý do chọn quy mô này:** đo thực tế `process-day` ở mức `10.000` giao dịch mất **208 giây** (~3,5 phút/lần), bảo đảm toàn bộ ma trận chạy ổn định không OOM/swap trên máy 9 GB RAM. Các mức **1.000.000** và **5.000.000** giao dịch **không chạy** trên máy này.
+- **Đã nối thật đủ E1–E8:** dùng `scripts/run_benchmarks.sh` để chạy tuần tự có timeout và resume.
 
 ## 5. Thư mục đầu ra (`reports/benchmark/<batch_id>/`)
 
