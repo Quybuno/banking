@@ -165,7 +165,7 @@ def executor() -> Iterator[SqlExecutor]:
 def test_dataset_id_is_optional_after_0002_and_down_refuses_to_lose_rows(
     executor: SqlExecutor,
 ) -> None:
-    assert migrate_up(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == ["0001", "0002"]
+    assert migrate_up(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == ["0001", "0002", "0003"]
     insert = """
     INSERT INTO ingest_batches (
         query_name, batch_id, dataset_id, ingestion_date,
@@ -175,8 +175,8 @@ def test_dataset_id_is_optional_after_0002_and_down_refuses_to_lose_rows(
     executor.execute_in_transaction([insert])
 
     with pytest.raises(MigrationError, match="dataset_id"):
-        migrate_down(executor, DEFAULT_CONTROL_MIGRATIONS_DIR, steps=1)
-    # Thất bại thì không mất dữ liệu và version vẫn được ghi nhận.
+        migrate_down(executor, DEFAULT_CONTROL_MIGRATIONS_DIR, steps=2)
+    # Mỗi version một transaction: 0003 đã gỡ xong, 0002 từ chối nên vẫn còn và không mất dữ liệu.
     assert get_applied_versions(executor) == ["0001", "0002"]
     count = executor.query_versions("SELECT COUNT(*)::text FROM ingest_batches;")
     assert count == ["1"]
@@ -193,16 +193,16 @@ def test_control_migrations_up_down_up_and_unique_constraints(executor: SqlExecu
 
     # 1. Đưa về trạng thái sạch rồi chạy up -> down -> up
     migrate_down(executor, DEFAULT_CONTROL_MIGRATIONS_DIR)
-    assert migrate_up(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == ["0001", "0002"]
-    assert get_applied_versions(executor) == ["0001", "0002"]
+    assert migrate_up(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == ["0001", "0002", "0003"]
+    assert get_applied_versions(executor) == ["0001", "0002", "0003"]
 
     # Chạy lại up lần nữa không lỗi và không áp dụng lại
     assert migrate_up(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == []
 
     # Kiểm tra down rồi up lại
-    assert migrate_down(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == ["0002", "0001"]
+    assert migrate_down(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == ["0003", "0002", "0001"]
     assert get_applied_versions(executor) == []
-    assert migrate_up(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == ["0001", "0002"]
+    assert migrate_up(executor, DEFAULT_CONTROL_MIGRATIONS_DIR) == ["0001", "0002", "0003"]
 
     try:
         # 2. Kiểm tra unique constraint (query_name, batch_id) trên ingest_batches
