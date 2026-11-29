@@ -21,7 +21,10 @@ from pyspark.sql import Window
 from pyspark.sql import functions as F
 
 from n06.config import AppConfig, ConfigValidationError, load_config
-from n06.spark_jobs import plan
+from n06.ingestion import layout
+from n06.ingestion.spark_session import build_spark
+from n06.spark_jobs import plan, s3_listing
+from n06.storage import BatchCommitCoordinator, IngestBatchRecord, connect_control_store
 
 RESULT_PREFIX = "N06_BENCH_SPARK_RESULT="
 
@@ -40,11 +43,28 @@ def _percentile(sorted_vals: Sequence[float], q: float) -> float:
     return round(float(sorted_vals[lo]) * (1.0 - frac) + float(sorted_vals[hi]) * frac, 4)
 
 
+def _committed_batches(cfg: AppConfig, query_name: str) -> list[IngestBatchRecord]:
+    """Chỉ đọc batch đã commit trong `ingest_batches` (đặc tả I.8.1)."""
+    store = connect_control_store(cfg.postgres.control)
+    batches = BatchCommitCoordinator(store).list_committed_ingest_batches(query_name=query_name)
+    if not batches:
+        raise RuntimeError(f"Không có batch COMMITTED nào của query {query_name!r}.")
+    return list(batches)
+
+
+def _silver_transaction_paths(cfg: AppConfig, dataset_id: str) -> list[str]:
+    store = connect_control_store(cfg.postgres.control)
+    snapshots = store.list_current_snapshots(
+        dataset_id=dataset_id, layer=plan.LAYER_SILVER, entity="transactions"
+    )
+    return [s.output_path for s in snapshots]
+
+
 def _run_ingest_metrics(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object]:
-    spark = plan.build_spark(cfg, "n06-bench-ingest-metrics")
+    spark = build_spark(cfg, "n06-bench-ingest-metrics")
     try:
-        raw_root = plan.layer_root(cfg, plan.LAYER_RAW, "events")
-        df = spark.read.parquet(raw_root).filter(F.col("query_name") == args.query_name)
+        batches = _committed_batches(cfg, args.query_name)
+        df = spark.read.parquet(*[b.raw_path for b in batches])
         physical_rows = df.count()
 
         # Trích `event_id` từ JSON payload để đếm unique source events vs physical replay.
@@ -103,13 +123,9 @@ def _run_ingest_metrics(cfg: AppConfig, args: argparse.Namespace) -> dict[str, o
 
 
 def _run_e4_format(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object]:
-    spark = plan.build_spark(cfg, "n06-bench-e4-format")
+    spark = build_spark(cfg, "n06-bench-e4-format")
     try:
-        from n06.storage.control_store import connect_control_store
-
-        store = connect_control_store(cfg.postgres.control)
-        snapshots = store.list_current_snapshots(args.dataset_id, layer=plan.LAYER_SILVER)
-        tx_paths = [s.output_path for s in snapshots if s.entity == "transactions"]
+        tx_paths = _silver_transaction_paths(cfg, args.dataset_id)
         if not tx_paths:
             raise RuntimeError(
                 f"Không tìm thấy Silver transactions đã commit cho dataset_id={args.dataset_id}"
@@ -135,9 +151,7 @@ def _run_e4_format(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object
         )
         mid_date = args.query_date or (dates[len(dates) // 2] if dates else cfg.dataset.from_date)
 
-        out_uri = (
-            f"{plan.layer_root(cfg, cfg.paths.benchmark_prefix, 'e4')}/{args.run_id}/{args.format}"
-        )
+        out_uri = f"{layout.benchmark_uri(cfg, 'e4', args.run_id)}{args.format}/"
 
         t_w0 = time.monotonic()
         writer = silver_df.write.mode("overwrite").partitionBy("business_date")
@@ -203,27 +217,36 @@ def _run_e4_format(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object
 
 def _run_e6_window(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object]:
     """E6: đếm phân bố partition Kafka + tính số dư lũy kế nhỏ nhất theo tài khoản/ngày (S612)."""
-    spark = plan.build_spark(cfg, "n06-bench-e6-window")
+    spark = build_spark(cfg, "n06-bench-e6-window")
     try:
-        raw_root = plan.layer_root(cfg, plan.LAYER_RAW, "events")
-        raw_df = spark.read.parquet(raw_root).filter(F.col("query_name") == args.query_name)
+        batches = _committed_batches(cfg, args.query_name)
+        raw_df = spark.read.parquet(*[b.raw_path for b in batches])
         part_rows = raw_df.groupBy("partition").count().collect()
         partition_counts = {str(r["partition"]): int(r["count"]) for r in part_rows}
 
-        bronze_ledger_root = plan.layer_root(cfg, plan.LAYER_BRONZE, "ledger_entries")
-        bdf = spark.read.parquet(bronze_ledger_root).filter(F.col("query_name") == args.query_name)
+        ledger_uris = [
+            uri
+            for b in batches
+            if s3_listing.exists(
+                spark, uri := layout.bronze_entity_uri(b.bronze_path, "ledger_entry")
+            )
+        ]
+        if not ledger_uris:
+            raise RuntimeError(f"Không có Bronze ledger_entry của query {args.query_name!r}.")
+        # Mỗi bút toán tính một lần: event phát lại không được cộng hai lần vào số dư lũy kế.
+        bdf = spark.read.parquet(*ledger_uris).dropDuplicates(["entry_id"])
         signed = F.when(F.col("side") == F.lit("CREDIT"), F.col("amount_minor")).otherwise(
             -F.col("amount_minor")
         )
         w = (
-            Window.partitionBy("account_id", "business_date")
+            Window.partitionBy("ledger_account_id", "business_date")
             .orderBy("event_time", "entry_id")
             .rowsBetween(Window.unboundedPreceding, Window.currentRow)
         )
         t0 = time.monotonic()
         min_bal_df = (
             bdf.withColumn("running_delta", F.sum(signed).over(w))
-            .groupBy("account_id", "business_date")
+            .groupBy("ledger_account_id", "business_date")
             .agg(F.min("running_delta").alias("min_running_delta"))
         )
         account_days = int(min_bal_df.count())
@@ -240,18 +263,13 @@ def _run_e6_window(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object
 
 def _run_e7_write_read(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object]:
     """E7: ghi Silver theo `business_date` (no_repartition vs repartition) rồi đọc lại."""
-    spark = plan.build_spark(cfg, "n06-bench-e7-write-read")
+    spark = build_spark(cfg, "n06-bench-e7-write-read")
     try:
-        from n06.storage.control_store import connect_control_store
-
-        store = connect_control_store(cfg.postgres.control)
-        snapshots = store.list_current_snapshots(args.dataset_id, layer=plan.LAYER_SILVER)
-        tx_paths = [s.output_path for s in snapshots if s.entity == "transactions"]
+        tx_paths = _silver_transaction_paths(cfg, args.dataset_id)
         if not tx_paths:
             raise RuntimeError(f"Thiếu Silver transactions cho dataset_id={args.dataset_id}")
         silver_df = spark.read.parquet(*tx_paths)
-        base_e7 = plan.layer_root(cfg, cfg.paths.benchmark_prefix, "e7")
-        out_uri = f"{base_e7}/{args.run_id}/{args.repartition_mode}"
+        out_uri = f"{layout.benchmark_uri(cfg, 'e7', args.run_id)}{args.repartition_mode}/"
 
         t_w0 = time.monotonic()
         df_to_write = (
@@ -279,13 +297,15 @@ def _run_e7_write_read(cfg: AppConfig, args: argparse.Namespace) -> dict[str, ob
 def _run_e8_spark(cfg: AppConfig, args: argparse.Namespace) -> dict[str, object]:
     """E8 (Spark): đọc cùng bản sao cục bộ Parquet Silver (Q-A, Q-B, Q-C + full outer join)."""
     t_start0 = time.monotonic()
-    spark = plan.build_spark(cfg, "n06-bench-e8-spark")
+    spark = build_spark(cfg, "n06-bench-e8-spark")
     startup_seconds = round(time.monotonic() - t_start0, 4)
     try:
-        tx_dir = f"file://{args.local_dir}/transactions"
-        st_dir = f"file://{args.local_dir}/statements"
-        tx_df = spark.read.parquet(tx_dir)
-        st_df = spark.read.parquet(st_dir)
+        local_dir = args.source_dir or args.local_dir
+        tx_dir = f"file://{local_dir}/transactions"
+        st_dir = f"file://{local_dir}/statements"
+        # Bản sao cục bộ có thư mục con theo ngày (không đặt tên dạng khóa=giá trị).
+        tx_df = spark.read.option("recursiveFileLookup", "true").parquet(tx_dir)
+        st_df = spark.read.option("recursiveFileLookup", "true").parquet(st_dir)
         dates = sorted(
             str(r["business_date"])
             for r in tx_df.select("business_date").distinct().collect()
@@ -372,6 +392,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--repartition-mode", choices=("no_repartition", "repartition"), default="repartition"
     )
     parser.add_argument("--local-dir", default="")
+    parser.add_argument("--source-dir", default="", help="thư mục được launcher gắn vào container")
     parser.add_argument("--query-date", default="")
     args = parser.parse_args(argv)
 

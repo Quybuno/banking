@@ -29,7 +29,8 @@ from n06.observability.sampler import (
     parse_driver_memory_mb,
     write_timeseries_csv,
 )
-from n06.observability.storage_metrics import download_s3_prefix, measure_object_store_layers
+from n06.observability.silver_copy import copy_committed_silver
+from n06.observability.storage_metrics import measure_object_store_layers
 from n06.observability.workloads import (
     ConfigVariant,
     DatasetPrepResult,
@@ -40,6 +41,7 @@ from n06.observability.workloads import (
     prepare_benchmark_dataset,
     prepare_shared_ingest,
 )
+from n06.storage.object_store import ObjectStoreError
 
 
 @dataclass(frozen=True)
@@ -318,21 +320,10 @@ def run_benchmark(
                     env=env,
                 )
             if spec.experiment == "E8":
-                from n06.storage.object_store import target_from_config
-
                 e8_host_dir = REPO_ROOT / "data" / "_e8_cache" / f"{batch_id}_{ds_tx}"
-                e8_container_dir = f"/opt/n06/data/_e8_cache/{batch_id}_{ds_tx}"
                 datasets_to_cleanup.append(e8_host_dir)
-                s3_target = target_from_config(cfg, env or {})
-                silver_prefix = cfg.paths.silver_prefix.strip("/")
-                for ent in ("transactions", "statements"):
-                    download_s3_prefix(
-                        s3_target,
-                        cfg.object_store.bucket,
-                        f"{silver_prefix}/{ent}/dataset_id={prep.dataset_id}",
-                        e8_host_dir / ent,
-                    )
-                e8_dirs_by_key[ds_key] = (e8_host_dir, e8_container_dir)
+                copy_committed_silver(cfg, prep.dataset_id, e8_host_dir, env=env or {})
+                e8_dirs_by_key[ds_key] = e8_host_dir
         active_variants.append(var)
 
     # Xen kẽ các cấu hình theo vòng lặp xác định bằng seed (ADR-0007 B2.2).
@@ -357,8 +348,7 @@ def run_benchmark(
         if spec.experiment == "E4":
             extra["e4_ref_holder"] = e4_ref_holder
         if spec.experiment == "E8" and ds_key in e8_dirs_by_key:
-            extra["e8_local_dir"] = str(e8_dirs_by_key[ds_key][0])
-            extra["e8_container_dir"] = e8_dirs_by_key[ds_key][1]
+            extra["e8_local_dir"] = str(e8_dirs_by_key[ds_key])
             extra["e8_ref_holder"] = e8_ref_by_tx.setdefault(ds_tx, {})
         row, run_metrics = _execute_single_run(
             cfg=cfg,
@@ -610,7 +600,14 @@ def _execute_single_run(
             for sname, sval, sunit in spark_rows:
                 metrics.append(MetricRow(run_id, sname, sval, sunit, "spark"))
 
-    for layer in measure_object_store_layers(cfg, env=env):
+    try:
+        storage_layers = measure_object_store_layers(cfg, env=env)
+    except ObjectStoreError as exc:
+        # Không ghi số 0 giả và không bỏ im lặng: hàng chỉ số nói rõ phần dung lượng bị thiếu.
+        storage_layers = []
+        metrics.append(MetricRow(run_id, "storage_metrics_unavailable", 1, "flag", "storage"))
+        print(f"[benchmark] Không đo được dung lượng object store ({run_id}): {exc}")
+    for layer in storage_layers:
         if layer.object_count > 0:
             metrics.extend(
                 [

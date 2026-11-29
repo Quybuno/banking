@@ -7,6 +7,7 @@ mọi lần chạy job trong container lỗi ngay khi nạp module, trong khi un
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -34,3 +35,12 @@ def test_modules_are_found() -> None:
 def test_module_does_not_import_the_cli_package(path: Path) -> None:
     bad = [n for n in _imported_names(path) if n == "n06.cli" or n.startswith("n06.cli.")]
     assert bad == []
+
+
+def test_job_modules_named_for_spark_submit_live_outside_host_only_packages() -> None:
+    """Nạp gói chỉ chạy trên host (kể cả qua `__init__`) làm job trong image Spark lỗi."""
+    names: set[str] = set()
+    for path in SRC.rglob("*.py"):
+        names |= set(re.findall(r"[\"'](n06(?:\.\w+)*\.\w+_job)[\"']", path.read_text("utf-8")))
+    assert "n06.spark_jobs.bench_spark_job" in names
+    assert [n for n in sorted(names) if n.split(".")[1] in HOST_ONLY] == []

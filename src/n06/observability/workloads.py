@@ -243,8 +243,9 @@ def _run_bench_spark_job(
     job_args: Sequence[str],
     env_file: Path | None,
     env: Mapping[str, str],
+    source_dir: Path | None = None,
 ) -> tuple[int, dict[str, Any] | None, str]:
-    """Chạy `n06.observability.bench_spark_job` trong Spark và parse JSON kết quả."""
+    """Chạy `n06.spark_jobs.bench_spark_job` trong Spark và parse JSON kết quả."""
     captured: list[str] = []
     out_buf = io.StringIO()
 
@@ -264,7 +265,7 @@ def _run_bench_spark_job(
 
     code = _run_job(
         "benchmark-spark",
-        "n06.observability.bench_spark_job",
+        "n06.spark_jobs.bench_spark_job",
         ["--mode", mode, *job_args],
         profile=cfg.profile,
         env_file=env_file,
@@ -272,6 +273,7 @@ def _run_bench_spark_job(
         runner=_cap_runner,
         docker_bin=None,
         out=out_buf,
+        source_dir=source_dir,
     )
     combined = out_buf.getvalue() + "\n" + "\n".join(captured)
     payload = _parse_prefixed_json(combined, "N06_BENCH_SPARK_RESULT=")
@@ -875,12 +877,7 @@ def _run_e4_format_workload(
 
     bench_prefix = cfg.paths.benchmark_prefix.strip("/")
     obj_prefix = f"{bench_prefix}/e4/{run_id}/{fmt}"
-    try:
-        sizes = list_s3_object_sizes(
-            target_from_config(cfg, env), cfg.object_store.bucket, obj_prefix
-        )
-    except Exception:
-        sizes = []
+    sizes = list_s3_object_sizes(target_from_config(cfg, env), cfg.object_store.bucket, obj_prefix)
     total_bytes = sum(sizes)
     obj_count = len(sizes)
 
@@ -967,12 +964,7 @@ def _run_e7_write_read_workload(
     bench_prefix = cfg.paths.benchmark_prefix.strip("/")
     obj_prefix = f"{bench_prefix}/e7/{run_id}/{rep_mode}"
     t_list0 = time.monotonic()
-    try:
-        sizes = list_s3_object_sizes(
-            target_from_config(cfg, env), cfg.object_store.bucket, obj_prefix
-        )
-    except Exception:
-        sizes = []
+    sizes = list_s3_object_sizes(target_from_config(cfg, env), cfg.object_store.bucket, obj_prefix)
     list_seconds = round(time.monotonic() - t_list0, 4)
     from n06.observability.storage_metrics import summarize_file_sizes
 
@@ -1095,14 +1087,11 @@ def _run_e8_engine_workload(
         code, payload, _ = _run_bench_spark_job(
             cfg,
             mode="e8-spark",
-            job_args=[
-                "--local-dir",
-                str(params.get("e8_container_dir") or local_dir),
-                "--query-date",
-                mid_date,
-            ],
+            job_args=["--query-date", mid_date],
             env_file=env_file,
             env=env,
+            # Launcher gắn thư mục này vào container và truyền `--source-dir`.
+            source_dir=local_dir,
         )
         if code != 0 or payload is None:
             return WorkloadResult(
