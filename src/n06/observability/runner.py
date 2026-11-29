@@ -29,14 +29,16 @@ from n06.observability.sampler import (
     parse_driver_memory_mb,
     write_timeseries_csv,
 )
-from n06.observability.storage_metrics import measure_object_store_layers
+from n06.observability.storage_metrics import download_s3_prefix, measure_object_store_layers
 from n06.observability.workloads import (
+    ConfigVariant,
     DatasetPrepResult,
     WorkloadNotRegisteredError,
     WorkloadRegistry,
     default_generator_config_path,
     default_workload_registry,
     prepare_benchmark_dataset,
+    prepare_shared_ingest,
 )
 
 
@@ -125,8 +127,8 @@ def _make_run_record(
         "ended_at": ended_at,
         "wall_seconds": round(wall_seconds, 4),
         "phase_seconds_json": canonical_json(phase_seconds),
-        "startup_seconds": None,
-        "end_to_end_seconds": round(wall_seconds, 4),
+        "startup_seconds": phase_seconds.get("startup"),
+        "end_to_end_seconds": phase_seconds.get("end_to_end", round(wall_seconds, 4)),
         "host_os": env_info.get("host_os"),
         "kernel": env_info.get("kernel"),
         "cpu_model": env_info.get("cpu_model"),
@@ -197,17 +199,36 @@ def run_benchmark(
     env_file: Path | None = None,
     env: dict[str, str] | None = None,
     keep_generated_data: bool = False,
+    tx_count: int | None = None,
 ) -> BenchmarkRunSummary:
     """Thực thi phiên benchmark và ghi kết quả đúng chuẩn ADR-0007."""
     cfg = load_config(profile=profile, env=env)
     reg = registry or default_workload_registry()
     spec = reg.get(experiment)
 
-    effective_levels = list(levels) if levels else [cfg.benchmark.smoke_level]
+    effective_levels = list(levels) if levels else None
     effective_reps = repetitions if repetitions is not None else cfg.benchmark.repetitions
     effective_warmup = warmup if warmup is not None else cfg.benchmark.warmup
     effective_seed = seed if seed is not None else cfg.dataset.seed
     effective_as_of = as_of_time or f"{cfg.dataset.to_date}T23:59:59Z"
+
+    if spec.variants_fn is not None:
+        variants = spec.variants_fn(cfg, effective_levels, tx_count)
+    else:
+        fallback_levels = effective_levels or [cfg.benchmark.smoke_level]
+        variants = [
+            ConfigVariant(
+                config_id=f"{spec.experiment}-{lvl}",
+                var_val=lvl,
+                var2_val=None,
+                tx_count=(
+                    lvl
+                    if spec.experiment == "E1"
+                    else (tx_count if tx_count is not None else cfg.dataset.transaction_count)
+                ),
+            )
+            for lvl in fallback_levels
+        ]
 
     batch_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     out_root = (
@@ -242,181 +263,213 @@ def run_benchmark(
     datasets_to_cleanup: list[Path] = []
     highest_level_ok: int | None = None
 
-    prepared_by_level: dict[int, DatasetPrepResult] = {}
-    for lvl in effective_levels:
-        tx_count = lvl if spec.experiment == "E1" else cfg.dataset.transaction_count
-        ds_dir = out_root / f"_tmp_dataset_{lvl}"
-        datasets_to_cleanup.append(ds_dir)
-        prep = prepare_benchmark_dataset(
-            cfg,
-            generator_config=gen_cfg_path,
-            out_dir=ds_dir,
-            transactions=tx_count,
-            seed=effective_seed,
-            env_file=env_file,
-            env=env,
-        )
-        if prep.exit_code != 0:
-            reason = "GUARD_REJECTED" if prep.exit_code == int(ExitCode.CAPACITY_ERROR) else "OTHER"
-            not_run_records.append(
-                NotRunRecord(
-                    experiment=spec.experiment,
-                    level=lvl,
-                    reason_code=reason,
-                    measured_evidence_json=canonical_json(
-                        {
-                            "exit_code": prep.exit_code,
-                            "disk_free_bytes_start": disk_free_start,
-                            "error": prep.error_message,
-                        }
-                    ),
-                    highest_level_run=highest_level_ok,
-                )
+    prepared_by_key: dict[tuple[int, str], DatasetPrepResult] = {}
+    shared_query_by_key: dict[tuple[int, str], str] = {}
+    e8_dirs_by_key: dict[tuple[int, str], tuple[Path, str]] = {}
+    active_variants: list[ConfigVariant] = []
+    for var in variants:
+        ds_tx = var.tx_count if var.tx_count is not None else cfg.dataset.transaction_count
+        ds_tag = str(var.extra_params.get("dataset_tag") or "default")
+        ds_dist = str(var.extra_params.get("account_distribution") or "UNIFORM")
+        ds_key = (ds_tx, ds_tag)
+        if ds_key not in prepared_by_key:
+            ds_dir = out_root / f"_tmp_dataset_{ds_tx}_{ds_tag}"
+            datasets_to_cleanup.append(ds_dir)
+            prep = prepare_benchmark_dataset(
+                cfg,
+                generator_config=gen_cfg_path,
+                out_dir=ds_dir,
+                transactions=ds_tx,
+                seed=effective_seed,
+                account_distribution=ds_dist,
+                env_file=env_file,
+                env=env,
             )
-            continue
-        prepared_by_level[lvl] = prep
+            if prep.exit_code != 0:
+                reason = (
+                    "GUARD_REJECTED" if prep.exit_code == int(ExitCode.CAPACITY_ERROR) else "OTHER"
+                )
+                lvl_num = var.var_val if isinstance(var.var_val, int) else ds_tx
+                not_run_records.append(
+                    NotRunRecord(
+                        experiment=spec.experiment,
+                        level=lvl_num,
+                        reason_code=reason,
+                        measured_evidence_json=canonical_json(
+                            {
+                                "exit_code": prep.exit_code,
+                                "disk_free_bytes_start": disk_free_start,
+                                "error": prep.error_message,
+                            }
+                        ),
+                        highest_level_run=highest_level_ok,
+                    )
+                )
+                continue
+            prepared_by_key[ds_key] = prep
+            if spec.needs_shared_ingest:
+                shared_query_by_key[ds_key] = prepare_shared_ingest(
+                    cfg,
+                    prep,
+                    batch_id=batch_id,
+                    as_of_time=effective_as_of,
+                    run_initial_process_day=spec.needs_shared_silver,
+                    env_file=env_file,
+                    env=env,
+                )
+            if spec.experiment == "E8":
+                from n06.storage.object_store import target_from_config
+
+                e8_host_dir = REPO_ROOT / "data" / "_e8_cache" / f"{batch_id}_{ds_tx}"
+                e8_container_dir = f"/opt/n06/data/_e8_cache/{batch_id}_{ds_tx}"
+                datasets_to_cleanup.append(e8_host_dir)
+                s3_target = target_from_config(cfg, env or {})
+                silver_prefix = cfg.paths.silver_prefix.strip("/")
+                for ent in ("transactions", "statements"):
+                    download_s3_prefix(
+                        s3_target,
+                        cfg.object_store.bucket,
+                        f"{silver_prefix}/{ent}/dataset_id={prep.dataset_id}",
+                        e8_host_dir / ent,
+                    )
+                e8_dirs_by_key[ds_key] = (e8_host_dir, e8_container_dir)
+        active_variants.append(var)
 
     # Xen kẽ các cấu hình theo vòng lặp xác định bằng seed (ADR-0007 B2.2).
     rng = random.Random(effective_seed)
     run_order = 0
+    e4_ref_holder: dict[str, Any] = {}
+    e8_ref_by_tx: dict[int, dict[str, Any]] = {}
+
+    def _run_variant(
+        var: ConfigVariant, *, rep: int, phase: str, cache_state: str, suffix: str
+    ) -> dict[str, Any]:
+        nonlocal run_order, highest_level_ok
+        run_order += 1
+        ds_tx = var.tx_count if var.tx_count is not None else cfg.dataset.transaction_count
+        ds_tag = str(var.extra_params.get("dataset_tag") or "default")
+        ds_key = (ds_tx, ds_tag)
+        ds = prepared_by_key[ds_key]
+        run_id = f"{batch_id}-{var.config_id}-{suffix}"
+        extra = dict(var.extra_params)
+        if ds_key in shared_query_by_key:
+            extra["shared_query_name"] = shared_query_by_key[ds_key]
+        if spec.experiment == "E4":
+            extra["e4_ref_holder"] = e4_ref_holder
+        if spec.experiment == "E8" and ds_key in e8_dirs_by_key:
+            extra["e8_local_dir"] = str(e8_dirs_by_key[ds_key][0])
+            extra["e8_container_dir"] = e8_dirs_by_key[ds_key][1]
+            extra["e8_ref_holder"] = e8_ref_by_tx.setdefault(ds_tx, {})
+        row, run_metrics = _execute_single_run(
+            cfg=cfg,
+            spec_exp=spec.experiment,
+            var_name=spec.variable_name,
+            var_val=var.var_val,
+            var2_name=spec.variable2_name,
+            var2_val=var.var2_val,
+            ram_scope=spec.ram_scope,
+            runner_fn=spec.runner,
+            dataset=ds,
+            batch_id=batch_id,
+            run_id=run_id,
+            config_id=var.config_id,
+            repetition=rep,
+            run_order=run_order,
+            phase=phase,
+            cache_state=cache_state,
+            shared_with=("baseline" if share_baseline and phase == "measured" else None),
+            env_info=env_info,
+            config_hash=config_hash,
+            config_json=config_json,
+            as_of_time=effective_as_of,
+            driver_mb=driver_mb,
+            ts_dir=ts_dir,
+            extra_params=extra,
+            env_file=env_file,
+            env=env,
+        )
+        all_runs.append(row)
+        all_metrics.extend(run_metrics)
+        if row["status"] == "ok" and row["correctness_ok"] and isinstance(var.var_val, int):
+            highest_level_ok = (
+                var.var_val if highest_level_ok is None else max(highest_level_ok, var.var_val)
+            )
+        return row
 
     try:
         # Warm-up (repetition = 0)
-        if effective_warmup > 0:
-            order_levels = list(prepared_by_level.keys())
-            rng.shuffle(order_levels)
-            for lvl in order_levels:
+        if effective_warmup > 0 and active_variants:
+            order_vars = list(active_variants)
+            rng.shuffle(order_vars)
+            for var in order_vars:
                 for w_idx in range(effective_warmup):
-                    run_order += 1
-                    run_id = f"{batch_id}-{spec.experiment}-{lvl}-w{w_idx}"
-                    ds = prepared_by_level[lvl]
-                    row, run_metrics = _execute_single_run(
-                        cfg=cfg,
-                        spec_exp=spec.experiment,
-                        var_name=spec.variable_name,
-                        var_val=lvl,
-                        var2_name=spec.variable2_name,
-                        var2_val=None,
-                        ram_scope=spec.ram_scope,
-                        runner_fn=spec.runner,
-                        dataset=ds,
-                        batch_id=batch_id,
-                        run_id=run_id,
-                        config_id=f"{spec.experiment}-{lvl}",
-                        repetition=0,
-                        run_order=run_order,
-                        phase="warmup",
-                        cache_state="cold",
-                        shared_with=None,
-                        env_info=env_info,
-                        config_hash=config_hash,
-                        config_json=config_json,
-                        as_of_time=effective_as_of,
-                        driver_mb=driver_mb,
-                        ts_dir=ts_dir,
-                        env_file=env_file,
-                        env=env,
-                    )
-                    all_runs.append(row)
-                    all_metrics.extend(run_metrics)
+                    _run_variant(var, rep=0, phase="warmup", cache_state="cold", suffix=f"w{w_idx}")
 
         # Measured repetitions
-        counted_by_level: dict[int, int] = {lvl: 0 for lvl in prepared_by_level}
+        counted_by_cid: dict[str, int] = {v.config_id: 0 for v in active_variants}
         for rep in range(1, effective_reps + 1):
-            order_levels = list(prepared_by_level.keys())
-            rng.shuffle(order_levels)
-            for lvl in order_levels:
-                run_order += 1
-                run_id = f"{batch_id}-{spec.experiment}-{lvl}-r{rep}"
-                ds = prepared_by_level[lvl]
-                row, run_metrics = _execute_single_run(
-                    cfg=cfg,
-                    spec_exp=spec.experiment,
-                    var_name=spec.variable_name,
-                    var_val=lvl,
-                    var2_name=spec.variable2_name,
-                    var2_val=None,
-                    ram_scope=spec.ram_scope,
-                    runner_fn=spec.runner,
-                    dataset=ds,
-                    batch_id=batch_id,
-                    run_id=run_id,
-                    config_id=f"{spec.experiment}-{lvl}",
-                    repetition=rep,
-                    run_order=run_order,
-                    phase="measured",
-                    cache_state="warm",
-                    shared_with="baseline" if share_baseline else None,
-                    env_info=env_info,
-                    config_hash=config_hash,
-                    config_json=config_json,
-                    as_of_time=effective_as_of,
-                    driver_mb=driver_mb,
-                    ts_dir=ts_dir,
-                    env_file=env_file,
-                    env=env,
+            order_vars = list(active_variants)
+            rng.shuffle(order_vars)
+            for var in order_vars:
+                row = _run_variant(
+                    var, rep=rep, phase="measured", cache_state="warm", suffix=f"r{rep}"
                 )
-                all_runs.append(row)
-                all_metrics.extend(run_metrics)
                 if row["counted"]:
-                    counted_by_level[lvl] += 1
-                if row["status"] == "ok" and row["correctness_ok"]:
-                    highest_level_ok = (
-                        lvl if highest_level_ok is None else max(highest_level_ok, lvl)
-                    )
+                    counted_by_cid[var.config_id] += 1
 
         # Chạy bù tối đa `max_makeup_runs` lần mỗi cấu hình khi thiếu lần đếm được (ADR-0007 B2.5).
-        for lvl in prepared_by_level:
+        for var in active_variants:
             makeup_idx = 0
             while (
-                counted_by_level[lvl] < effective_reps
+                counted_by_cid[var.config_id] < effective_reps
                 and makeup_idx < cfg.benchmark.max_makeup_runs
             ):
                 makeup_idx += 1
                 rep = effective_reps + makeup_idx
-                run_order += 1
-                run_id = f"{batch_id}-{spec.experiment}-{lvl}-m{makeup_idx}"
-                ds = prepared_by_level[lvl]
-                row, run_metrics = _execute_single_run(
-                    cfg=cfg,
-                    spec_exp=spec.experiment,
-                    var_name=spec.variable_name,
-                    var_val=lvl,
-                    var2_name=spec.variable2_name,
-                    var2_val=None,
-                    ram_scope=spec.ram_scope,
-                    runner_fn=spec.runner,
-                    dataset=ds,
-                    batch_id=batch_id,
-                    run_id=run_id,
-                    config_id=f"{spec.experiment}-{lvl}",
-                    repetition=rep,
-                    run_order=run_order,
-                    phase="measured",
-                    cache_state="warm",
-                    shared_with="baseline" if share_baseline else None,
-                    env_info=env_info,
-                    config_hash=config_hash,
-                    config_json=config_json,
-                    as_of_time=effective_as_of,
-                    driver_mb=driver_mb,
-                    ts_dir=ts_dir,
-                    env_file=env_file,
-                    env=env,
+                row = _run_variant(
+                    var, rep=rep, phase="measured", cache_state="warm", suffix=f"m{makeup_idx}"
                 )
-                all_runs.append(row)
-                all_metrics.extend(run_metrics)
                 if row["counted"]:
-                    counted_by_level[lvl] += 1
-                if row["status"] == "ok" and row["correctness_ok"]:
-                    highest_level_ok = (
-                        lvl if highest_level_ok is None else max(highest_level_ok, lvl)
-                    )
+                    counted_by_cid[var.config_id] += 1
     finally:
         if not keep_generated_data:
             for d in datasets_to_cleanup:
                 if d.exists():
                     shutil.rmtree(d, ignore_errors=True)
+
+    # E5: tính speedup = T(1)/T(N) và hiệu suất = speedup/N nếu có cả T(1) hợp lệ.
+    if spec.experiment == "E5":
+        import statistics
+
+        t1_vals = [
+            float(r["wall_seconds"])
+            for r in all_runs
+            if r.get("phase") == "measured"
+            and r.get("status") == "ok"
+            and r.get("correctness_ok")
+            and r.get("variable_value") == 1
+        ]
+        if t1_vals:
+            t1_med = statistics.median(t1_vals)
+            for r in all_runs:
+                cores = r.get("variable_value")
+                ws = r.get("wall_seconds")
+                if (
+                    r.get("phase") == "measured"
+                    and r.get("status") == "ok"
+                    and isinstance(cores, int)
+                    and cores > 0
+                    and isinstance(ws, (int, float))
+                    and ws > 0
+                ):
+                    speedup = round(t1_med / float(ws), 4)
+                    eff = round(speedup / cores, 4)
+                    all_metrics.append(
+                        MetricRow(str(r["run_id"]), "e5_speedup", speedup, "ratio", "e5")
+                    )
+                    all_metrics.append(
+                        MetricRow(str(r["run_id"]), "e5_efficiency", eff, "ratio", "e5")
+                    )
 
     written = write_benchmark_bundle(
         out_root,
@@ -443,7 +496,7 @@ def _execute_single_run(
     cfg: AppConfig,
     spec_exp: str,
     var_name: str,
-    var_val: int,
+    var_val: Any,
     var2_name: str | None,
     var2_val: Any,
     ram_scope: str,
@@ -463,6 +516,7 @@ def _execute_single_run(
     as_of_time: str,
     driver_mb: float,
     ts_dir: Path,
+    extra_params: dict[str, Any] | None = None,
     env_file: Path | None = None,
     env: dict[str, str] | None = None,
 ) -> tuple[dict[str, Any], list[MetricRow]]:
@@ -474,19 +528,21 @@ def _execute_single_run(
 
     sampler.start()
     try:
+        call_params: dict[str, Any] = {
+            "experiment": spec_exp,
+            "kafka_partitions": (var_val if spec_exp == "E2" else cfg.kafka.num_partitions),
+            "run_process_day": spec_exp == "E1",
+            "as_of_time": as_of_time,
+            "env_file": env_file,
+            "env": env,
+            **(extra_params or {}),
+        }
         res = runner_fn(
             cfg,
             dataset,
             run_id,
             var_val,
-            {
-                "experiment": spec_exp,
-                "kafka_partitions": (var_val if spec_exp == "E2" else cfg.kafka.num_partitions),
-                "run_process_day": spec_exp == "E1",
-                "as_of_time": as_of_time,
-                "env_file": env_file,
-                "env": env,
-            },
+            call_params,
         )
     except Exception as exc:
         from n06.observability.workloads import WorkloadResult

@@ -30,6 +30,7 @@ def run_benchmark_cli(
     share_baseline: bool = False,
     generator_config: Path | None = None,
     registry: WorkloadRegistry | None = None,
+    tx_count: int | None = None,
     as_json: bool = False,
     out: TextIO | None = None,
     env: Mapping[str, str] | None = None,
@@ -77,6 +78,7 @@ def run_benchmark_cli(
             share_baseline=share_baseline,
             generator_config=generator_config,
             registry=registry,
+            tx_count=tx_count,
             env=merged_env,
         )
     except WorkloadNotRegisteredError as exc:

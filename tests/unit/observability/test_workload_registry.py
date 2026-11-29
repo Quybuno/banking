@@ -17,16 +17,15 @@ from n06.observability.workloads import (
 )
 
 
-def test_default_registry_has_e1_and_e2_only() -> None:
+def test_default_registry_has_full_e1_through_e8() -> None:
     reg = default_workload_registry()
-    assert reg.available_experiments() == ["E1", "E2"]
+    assert reg.available_experiments() == ["E1", "E2", "E3", "E4", "E5", "E6", "E7", "E8"]
     assert reg.get("e1").experiment == "E1"
-    for missing in ("E3", "E4", "E5", "E6", "E7", "E8"):
-        with pytest.raises(WorkloadNotRegisteredError, match="Chưa có workload"):
-            reg.get(missing)
+    with pytest.raises(WorkloadNotRegisteredError, match="Chưa có workload"):
+        reg.get("E99")
 
 
-@pytest.mark.parametrize("experiment", ["E3", "E4", "E5", "E6", "E7", "E8"])
+@pytest.mark.parametrize("experiment", ["E99"])
 def test_cli_reports_missing_workload_with_named_exit_code(experiment: str, tmp_path: Path) -> None:
     env_file = tmp_path / ".env"
     env_file.write_text(
@@ -209,3 +208,40 @@ def test_ingest_stages_parses_process_day_result_and_blocks_invalid(
     res_inv = _run_ingest_stages(cfg, ds, "run-3", 100, {"run_process_day": True, "env": test_env})
     assert res_inv.status == "invalid"
     assert res_inv.correctness_ok is False
+
+
+def test_p0_variants_for_e3_e4_e5() -> None:
+    from n06.config import load_config
+
+    cfg = load_config(
+        profile="test",
+        env={
+            "N06_OBJECT_STORE_ACCESS_KEY": "ak",
+            "N06_OBJECT_STORE_SECRET_KEY": "sk",
+            "N06_POSTGRES_MART_PASSWORD": "pw",
+            "N06_POSTGRES_CONTROL_PASSWORD": "pw",
+            "N06_POSTGRES_AIRFLOW_PASSWORD": "pw",
+            "N06_POSTGRES_METABASE_PASSWORD": "pw",
+        },
+    )
+    reg = default_workload_registry()
+    e3_vars = reg.get("E3").variants_fn(cfg, None, 1000)  # type: ignore[misc]
+    assert len(e3_vars) == 6
+    assert {v.config_id for v in e3_vars} == {
+        "E3-8-aqe_on",
+        "E3-8-aqe_off",
+        "E3-50-aqe_on",
+        "E3-50-aqe_off",
+        "E3-200-aqe_on",
+        "E3-200-aqe_off",
+    }
+    e4_vars = reg.get("E4").variants_fn(cfg, None, 1000)  # type: ignore[misc]
+    assert [v.var_val for v in e4_vars] == ["json", "parquet"]
+    e5_vars = reg.get("E5").variants_fn(cfg, None, 1000)  # type: ignore[misc]
+    assert [v.var_val for v in e5_vars] == [1, 2, 4]
+    e6_vars = reg.get("E6").variants_fn(cfg, None, 1000)  # type: ignore[misc]
+    assert len(e6_vars) == 4
+    e7_vars = reg.get("E7").variants_fn(cfg, None, 1000)  # type: ignore[misc]
+    assert [v.var_val for v in e7_vars] == ["no_repartition", "repartition"]
+    e8_vars = reg.get("E8").variants_fn(cfg, None, 1000)  # type: ignore[misc]
+    assert [v.var_val for v in e8_vars] == ["spark", "duckdb"]
