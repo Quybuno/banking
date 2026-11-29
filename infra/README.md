@@ -38,6 +38,19 @@ docker compose --profile core down
 docker compose --profile core down -v
 ```
 
+## Kafka UI (profile `kafka-ui`)
+
+Công cụ xem topic, partition, offset và nội dung message khi demo. Chế độ chỉ đọc, chỉ mở trên `127.0.0.1`.
+
+```bash
+# Bật (Kafka phải đang chạy)
+docker compose --profile core --profile kafka-ui up -d --no-deps --wait kafka-ui
+# Mở http://localhost:18088 (đổi cổng bằng N06_KAFKA_UI_HOST_PORT)
+
+# Tắt trước khi đo benchmark hoặc khi thiếu RAM
+docker compose --profile kafka-ui stop kafka-ui
+```
+
 ## Cách build và kiểm tra riêng image Spark
 
 ```bash
