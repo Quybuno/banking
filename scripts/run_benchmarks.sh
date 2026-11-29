@@ -53,6 +53,17 @@ if [[ "${1:-}" == "--smoke" ]]; then
   )
 fi
 
+# ADR-0007 B2.1: đo khi Metabase và Airflow đã tắt.
+docker compose --profile bi --profile orchestration stop >/dev/null 2>&1 || true
+
+# Event log của một lần process-day nặng hàng trăm MB; nén sau mỗi bước để cả đợt không đầy đĩa.
+EVENT_LOG_DIR="$REPO_ROOT/data/spark-events"
+compress_event_logs() {
+  [[ -d "$EVENT_LOG_DIR" ]] || return 0
+  find "$EVENT_LOG_DIR" -maxdepth 1 -type f -name 'local-*' ! -name '*.gz' ! -name '*.inprogress' \
+    -exec gzip -qf {} + || echo "[run_benchmarks] CẢNH BÁO: không nén được event log"
+}
+
 failures=0
 for entry in "${STEPS[@]}"; do
   IFS="|" read -r step_id exp extra_flags <<< "$entry"
@@ -63,6 +74,7 @@ for entry in "${STEPS[@]}"; do
   fi
 
   out_dir="$REPO_ROOT/reports/benchmark/${step_id}"
+  compress_event_logs
   echo "[run_benchmarks] Bắt đầu $step_id ($exp $extra_flags) -> $out_dir (timeout=${STEP_TIMEOUT}s)"
   # shellcheck disable=SC2086
   if timeout "$STEP_TIMEOUT" uv run --extra benchmark n06 benchmark \
@@ -82,5 +94,6 @@ for entry in "${STEPS[@]}"; do
   fi
 done
 
+compress_event_logs
 echo "[run_benchmarks] Kết thúc đợt đo (failures=$failures)"
 exit 0

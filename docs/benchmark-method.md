@@ -46,3 +46,5 @@ Tham số chính:
 - `timeseries/<run_id>.csv`: chuỗi thời gian CPU/RAM/swap/container.
 - `environment.json`: thông số phần cứng, container limits và phiên bản lúc bắt đầu phiên.
 - `charts/*.png`: biểu đồ vẽ bằng `matplotlib` từ `summary.csv`, ghi `batch_id` và `commit_sha`.
+
+- `scripts/run_benchmarks.sh` nén event log (`data/spark-events/local-*.gz`) sau mỗi bước; đường dẫn `spark_event_log_ref` trong kết quả trỏ tới file trước khi nén (thêm `.gz`).
