@@ -17,6 +17,7 @@ dev = [
 ]
 benchmark = [
     "matplotlib==3.11.2",
+    "duckdb==1.5.6",
 ]
 
 [project.scripts]
