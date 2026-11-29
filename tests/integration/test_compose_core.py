@@ -111,7 +111,7 @@ def test_compose_file_structure_and_no_latest_or_secrets() -> None:
 
     # 3. Không dùng tag :latest cho bất kỳ image nào
     images = re.findall(r"^\s*image:\s*(\S+)\s*$", content, re.MULTILINE)
-    # Bốn image lõi (T02) cùng hai image của profile `orchestration` (T60) và `bi` (T43);
+    # Bốn image lõi (T02), image của profile `orchestration` (T60), `bi` (T43) và `kafka-ui`;
     # image lạ lọt vào Compose làm test này đỏ.
     repositories = {img.split("@")[0].rsplit(":", 1)[0] for img in images}
     assert repositories == {
@@ -121,6 +121,7 @@ def test_compose_file_structure_and_no_latest_or_secrets() -> None:
         "n06-spark",
         "n06-airflow",
         "metabase/metabase",
+        "ghcr.io/kafbat/kafka-ui",
     }
     for img in images:
         assert ":" in img, f"Image '{img}' phải ghim tag phiên bản rõ ràng"

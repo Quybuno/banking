@@ -321,7 +321,7 @@ Cấu hình `demo-faults`, mốc `2026-01-02T18:00:00Z`.
 
 Đây là **một lần chạy**, gồm cả thời gian khởi động từng lệnh, không phải số đo benchmark.
 
-Bộ thứ hai cùng cấu hình, seed 43 (35.648 bản ghi vật lý, 9.905 giao dịch, 9.973 khóa, control report khớp 12/12, không bản ghi bị loại) cũng chạy thành công. `process-day` lần này mất 166 giây so với 217 giây, cho thấy một lần chạy đơn lẻ dao động lớn. Dashboard demo hiển thị gộp hai bộ: 19.811 giao dịch và 19.943 khóa đối soát.
+Bộ thứ hai cùng cấu hình, seed 43 (35.648 bản ghi vật lý, 9.905 giao dịch, 9.973 khóa, control report khớp 12/12, không bản ghi bị loại) cũng chạy thành công. `process-day` lần này mất 166 giây so với 217 giây, cho thấy một lần chạy đơn lẻ dao động lớn. Dashboard demo cộng gộp hai bộ này (19.811 giao dịch, 19.943 khóa đối soát) với các đợt demo tích lũy `n06-live-*` chạy thêm bằng `scripts/demo_live.py`: mỗi đợt ghi tiếp vào cùng topic và query streaming, dashboard tự cộng sau khi nạp mart. Đợt đầu 500 giao dịch có 498 khóa đối soát, khớp toàn bộ với bộ tính đáp án độc lập; `process-day` của đợt này mất 236 giây.
 
 ### 4.2. Phương pháp đo
 Chi tiết: `docs/benchmark-method.md`, ADR-0007 và ADR-0019.

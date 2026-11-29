@@ -1,0 +1,10 @@
+{
+  "profile": "demo",
+  "generator_config": "contracts/N06_INPUT_CONTRACT_V1/config/generator.demo-faults.json",
+  "dataset_prefix": "n06-live-",
+  "seed_base": 1000,
+  "as_of_time": "2026-01-02T18:00:00Z",
+  "data_dir": "data/live",
+  "lock_file": "/tmp/n06-integration.lock",
+  "wait_timeout_seconds": 600
+}

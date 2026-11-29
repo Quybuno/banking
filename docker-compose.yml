@@ -332,6 +332,35 @@ services:
       start_period: 60s
     restart: unless-stopped
 
+  kafka-ui:
+    # Xem topic, message, offset khi demo. Profile riêng, chỉ đọc, chỉ mở trên localhost.
+    image: ghcr.io/kafbat/kafka-ui:v1.5.1@sha256:c0585fdfed6a9b8adedc3b0965113d4a84f292d61e58a2c7dcc603394defb7d1
+    profiles:
+      - kafka-ui
+    hostname: kafka-ui
+    networks:
+      - n06-net
+    ports:
+      - "127.0.0.1:${N06_KAFKA_UI_HOST_PORT:-18088}:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: "n06"
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: "kafka:9092"
+      KAFKA_CLUSTERS_0_READONLY: "true"
+      JAVA_OPTS: "-Xmx${N06_KAFKA_UI_HEAP:-384m}"
+    mem_limit: 768m
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - "wget -qO- http://127.0.0.1:8080/actuator/health | grep -q UP"
+      interval: 10s
+      timeout: 10s
+      retries: 18
+      start_period: 30s
+    restart: "no"
+
 networks:
   n06-net:
     name: n06_network

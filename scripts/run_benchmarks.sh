@@ -54,7 +54,7 @@ if [[ "${1:-}" == "--smoke" ]]; then
 fi
 
 # ADR-0007 B2.1: đo khi Metabase và Airflow đã tắt.
-docker compose --profile bi --profile orchestration stop >/dev/null 2>&1 || true
+docker compose --profile bi --profile orchestration --profile kafka-ui stop >/dev/null 2>&1 || true
 
 # Event log của một lần process-day nặng hàng trăm MB; nén sau mỗi bước để cả đợt không đầy đĩa.
 EVENT_LOG_DIR="$REPO_ROOT/data/spark-events"

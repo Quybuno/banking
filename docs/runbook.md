@@ -60,3 +60,26 @@ Tài liệu vận hành cho N06 theo `docs/spec.md` Phần I mục 8.3, 9, 10 v�
    - `recon_source_pointers`: danh sách đường dẫn file sao kê / bản ghi nguồn tham gia đối soát.
    - `transaction_id`, `account_from`, `account_to`, `transaction_source_pointer`: giao dịch nội bộ và tọa độ nguồn (Bronze/Kafka).
    - `internal_*` vs `statement_*`, `issue_codes`, `discrepancy_age_seconds`: nguyên nhân và tuổi sai lệch.
+
+## 4. Demo tích lũy
+
+Chạy thêm một đợt dữ liệu mới nối vào cùng topic Kafka (`events_topic`) và cùng query streaming (`query_name`) mặc định của profile `demo`, tự đánh số `dataset_id` (`n06-live-001`, `n06-live-002`, ...) và nạp tới mart để dashboard Metabase tự cộng dồn:
+
+1. **Dừng Metabase, Airflow và Kafka UI trước khi chạy** (tránh tranh chấp RAM với Spark):
+   ```bash
+   docker compose --profile bi --profile orchestration --profile kafka-ui stop
+   ```
+2. **Xem trước (tùy chọn) và chạy đợt mới:**
+   ```bash
+   .venv/bin/python scripts/demo_live.py --transactions 500 --dry-run
+   .venv/bin/python scripts/demo_live.py --transactions 500
+   ```
+3. **Bật lại Metabase / Kafka UI sau khi xong** (để Airflow tắt nếu không dùng):
+   ```bash
+   docker start n06-metabase-1 n06-kafka-ui-1
+   ```
+
+**Giới hạn đã biết:**
+1. `process-day` đọc toàn bộ lớp Bronze của `query_name` dùng chung nên thời gian chạy sẽ chậm dần khi số đợt tích lũy tăng.
+2. Không publish dữ liệu JSON hỏng hoặc negative suite vào topic chung, vì lỗi parse không lọc theo `dataset_id` và có thể làm các đợt khác bị chặn publish bởi cổng chất lượng.
+3. Mọi đợt dùng cùng khoảng ngày nghiệp vụ (`from_date`..`to_date` trong `generator.demo-faults.json`).
